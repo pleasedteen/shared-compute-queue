@@ -1,0 +1,23 @@
+{
+  "*": { "type": "value", "result": { "default": true } },
+  "root": {
+    "type": "fanout",
+    "childKeys": ["layer-a", "layer-b"],
+    "aggregate": "object"
+  },
+  "layer-a": {
+    "type": "fanout",
+    "childKeys": ["leaf-1", "leaf-2"],
+    "aggregate": "sum"
+  },
+  "layer-b": { "type": "value", "result": 40 },
+  "leaf-1": { "type": "value", "result": 1 },
+  "leaf-2": { "type": "sleep", "ms": 150, "result": 2 },
+  "shared-child": { "type": "value", "result": 7 },
+  "parent-one": { "type": "fanout", "childKeys": ["shared-child"], "aggregate": "sum" },
+  "parent-two": { "type": "fanout", "childKeys": ["shared-child"], "aggregate": "sum" },
+  "flaky-node": { "type": "flaky", "failFirst": 2, "result": { "ok": "eventually" } },
+  "crash-node": { "type": "crashOnce", "result": { "ok": "after-crash" } },
+  "slow-node": { "type": "sleep", "ms": 1500, "result": { "slow": true } },
+  "doomed": { "type": "fail", "code": "BAD_ARTIFACT", "message": "checksum mismatch" }
+}

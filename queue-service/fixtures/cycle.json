@@ -1,0 +1,5 @@
+{
+  "alpha": { "type": "fanout", "childKeys": ["beta"], "aggregate": "object" },
+  "beta":  { "type": "fanout", "childKeys": ["gamma"], "aggregate": "object" },
+  "gamma": { "type": "fanout", "childKeys": ["alpha"], "aggregate": "object" }
+}

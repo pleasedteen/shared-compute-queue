@@ -1,0 +1,6 @@
+{
+  "cancel-root": { "type": "fanout", "childKeys": ["cancel-shared", "cancel-slow"], "aggregate": "object" },
+  "cancel-shared": { "type": "value", "result": 99 },
+  "cancel-slow": { "type": "sleep", "ms": 2000, "result": { "slow": true } },
+  "other-root": { "type": "fanout", "childKeys": ["cancel-shared"], "aggregate": "sum" }
+}

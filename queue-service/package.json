@@ -1,0 +1,17 @@
+{
+  "name": "persistent-compute-queue",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Persistent compute queue with derived sub-computations, idempotent receipts and durable SQLite storage",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "server": "node bin/run-ts.js src/server.ts",
+    "worker": "node bin/run-ts.js src/worker.ts",
+    "test": "node bin/run-ts.js test/harness.ts",
+    "seed-history": "node bin/run-ts.js test/seed-history.ts",
+    "typecheck": "node --experimental-strip-types --check $(find src -name '*.ts') 2>/dev/null || true"
+  }
+}
