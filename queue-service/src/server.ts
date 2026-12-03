@@ -94,6 +94,13 @@ export function createApp(store: Store, leaseTtlMs: number): Server {
         return sendJson(res, 200, env);
       }
 
+      if (req.method === "GET" && path.startsWith("/requests/") && path.endsWith("/diag")) {
+        const requestId = decodeURIComponent(path.slice("/requests/".length, -"/diag".length));
+        const diag = await store.getRequestDiag(requestId);
+        if (!diag) throw new StoreError(ErrorCodes.NOT_FOUND, `unknown request ${requestId}`);
+        return sendJson(res, 200, diag);
+      }
+
       if (req.method === "GET" && path.startsWith("/requests/")) {
         const requestId = decodeURIComponent(path.slice("/requests/".length));
         const view = await store.getRequest(requestId);
@@ -146,6 +153,16 @@ export function createApp(store: Store, leaseTtlMs: number): Server {
         const out = await store.lease(workerId, ttl, now);
         if (!out) return sendJson(res, 204, {});
         return sendJson(res, 200, out);
+      }
+
+      if (req.method === "POST" && path === "/worker/start") {
+        const opId = String(body.opId ?? "");
+        const leaseId = Number(body.leaseId);
+        const nodeKey = String(body.nodeKey ?? "");
+        if (!opId || !Number.isInteger(leaseId) || !nodeKey) {
+          throw new StoreError(ErrorCodes.BAD_REQUEST, "opId, leaseId and nodeKey are required");
+        }
+        return sendJson(res, 200, await store.start(opId, leaseId, nodeKey, now));
       }
 
       if (req.method === "POST" && path === "/worker/complete") {

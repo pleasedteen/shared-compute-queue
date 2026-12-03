@@ -43,9 +43,37 @@ export interface ReceiptEnvelope<T> {
   /** Monotonic server sequence; explains the real commit order. */
   seq: number;
   opId: string;
-  kind: "submit" | "cancel" | "complete" | "declare" | "abandon";
+  kind: "submit" | "cancel" | "complete" | "declare" | "abandon" | "start";
   replay: boolean;
   receipt: T;
+}
+
+/** One recorded lease-lifecycle fact on a computation instance (epoch). */
+export interface DiagEvent {
+  /** Insertion order == the service's real commit order. */
+  id: number;
+  /** Commit seq of the enclosing op; null for sweep/cascade events. */
+  seq: number | null;
+  kind: "lease" | "start" | "lease_end";
+  nodeKey: string;
+  /** Computation instance; a same-key rebuild gets a fresh epoch. */
+  epoch: number;
+  leaseId: number | null;
+  workerId: string | null;
+  attempt: number | null;
+  /** lease_end reason: completed|failed|abandoned|declared|expired|invalidated */
+  reason: string | null;
+  detail: Result;
+  at: number;
+}
+
+export interface RequestDiagView {
+  requestId: string;
+  key: string;
+  state: RequestState;
+  /** Events that became effective while this request depended on the
+   *  computation, in the order the service committed them. */
+  events: DiagEvent[];
 }
 
 export interface ApiError {

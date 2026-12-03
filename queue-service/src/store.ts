@@ -20,9 +20,11 @@ import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { ErrorCodes } from "./types.ts";
 import type {
+  DiagEvent,
   LeaseView,
   NodeState,
   ReceiptEnvelope,
+  RequestDiagView,
   RequestState,
   RequestView,
   Result,
@@ -51,6 +53,8 @@ interface NodeRow {
   worker_id: string | null;
   lease_expires_at: number | null;
   attempt: number;
+  /** Computation instance id; bumped every time the same key is rebuilt. */
+  epoch: number;
   created_at: number;
   updated_at: number;
 }
@@ -154,6 +158,32 @@ export class Store {
         PRIMARY KEY (request_id, node_key)
       );
       CREATE INDEX IF NOT EXISTS idx_roots_node ON request_roots(node_key);
+      -- Diagnostics: lease-lifecycle events are recorded once per computation
+      -- instance (epoch), never per sharing request. A request's visibility is
+      -- a [from_id, to_id] window over its epoch's events, so one registration
+      -- is O(1) rows no matter how many requests share the computation, and a
+      -- per-request query reads only its own window via the indexes below.
+      CREATE TABLE IF NOT EXISTS diag_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        epoch INTEGER NOT NULL,
+        node_key TEXT NOT NULL,
+        seq INTEGER,
+        kind TEXT NOT NULL,
+        lease_id INTEGER,
+        worker_id TEXT,
+        attempt INTEGER,
+        reason TEXT,
+        detail TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_diag_epoch ON diag_events(epoch, id);
+      CREATE TABLE IF NOT EXISTS request_windows (
+        request_id TEXT NOT NULL,
+        epoch INTEGER NOT NULL,
+        from_id INTEGER NOT NULL,
+        to_id INTEGER,
+        PRIMARY KEY (request_id, epoch)
+      );
     `);
     const meta = this.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as
       | { value: string }
@@ -162,6 +192,12 @@ export class Store {
       this.db.prepare("INSERT INTO meta(key, value) VALUES('schema_version', '1')").run();
       this.db.prepare("INSERT INTO meta(key, value) VALUES('seq', '0')").run();
       this.db.prepare("INSERT INTO meta(key, value) VALUES('lease_seq', '0')").run();
+    }
+    this.db.prepare("INSERT OR IGNORE INTO meta(key, value) VALUES('epoch_seq', '0')").run();
+    // Upgrade path for databases created before diagnostics existed.
+    const nodeCols = this.db.prepare("PRAGMA table_info(nodes)").all() as { name: string }[];
+    if (!nodeCols.some((c) => c.name === "epoch")) {
+      this.db.exec("ALTER TABLE nodes ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0");
     }
   }
 
@@ -216,6 +252,97 @@ export class Store {
     this.prep("UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key='lease_seq'").run();
     const row = this.prep("SELECT value FROM meta WHERE key='lease_seq'").get() as { value: string };
     return Number(row.value);
+  }
+
+  private nextEpochId(): number {
+    this.prep("UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key='epoch_seq'").run();
+    const row = this.prep("SELECT value FROM meta WHERE key='epoch_seq'").get() as { value: string };
+    return Number(row.value);
+  }
+
+  // ---------------------------------------------------------- diagnostics
+  //
+  // Lease-lifecycle facts (lease granted, work-start confirmed, lease ended
+  // and why) are appended once per computation instance. Requests see the
+  // slice of their epoch's log that became effective while they depended on
+  // it; the log itself is plain history and survives cancellation, node
+  // reclamation and restarts.
+
+  private recordDiag(
+    epoch: number,
+    nodeKey: string,
+    seq: number | null,
+    kind: "lease" | "start" | "lease_end",
+    leaseId: number | null,
+    workerId: string | null,
+    attempt: number | null,
+    reason: string | null,
+    detail: unknown,
+    now: number,
+  ): void {
+    this.prep(
+      `INSERT INTO diag_events(epoch, node_key, seq, kind, lease_id, worker_id, attempt, reason, detail, created_at)
+       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      epoch,
+      nodeKey,
+      seq,
+      kind,
+      leaseId,
+      workerId,
+      attempt,
+      reason,
+      detail === null || detail === undefined ? null : JSON.stringify(detail),
+      now,
+    );
+  }
+
+  /** Open the request's visibility window on its root computation: events
+   *  already committed before the request attached stay invisible to it. */
+  private openRequestWindow(requestId: string, epoch: number): void {
+    const max = this.prep("SELECT COALESCE(MAX(id), 0) AS m FROM diag_events WHERE epoch=?").get(epoch) as {
+      m: number;
+    };
+    this.prep(
+      "INSERT OR IGNORE INTO request_windows(request_id, epoch, from_id, to_id) VALUES(?, ?, ?, NULL)",
+    ).run(requestId, epoch, max.m + 1);
+  }
+
+  /** Close the window when the request stops depending on the computation
+   *  (succeeded, failed or cancelled): later events of the epoch — including
+   *  cascade effects of this very detach — stay invisible to the request. */
+  private closeRequestWindow(requestId: string): void {
+    this.prep(
+      `UPDATE request_windows SET to_id = (
+         SELECT COALESCE(MAX(id), request_windows.from_id - 1) FROM diag_events
+          WHERE epoch = request_windows.epoch
+       ) WHERE request_id=? AND to_id IS NULL`,
+    ).run(requestId);
+  }
+
+  /** Reclaim every lease whose TTL has elapsed, recording one lease_end
+   *  ("expired") event per reclaimed lease. Bounded by active leased rows. */
+  private reclaimExpiredLeases(now: number): void {
+    const expired = this.prep(
+      "SELECT node_key, epoch, lease_id, worker_id, attempt, lease_expires_at FROM nodes " +
+        "WHERE state='leased' AND lease_expires_at <= ?",
+    ).all(now) as {
+      node_key: string;
+      epoch: number;
+      lease_id: number | null;
+      worker_id: string | null;
+      attempt: number;
+      lease_expires_at: number | null;
+    }[];
+    if (expired.length === 0) return;
+    this.prep(
+      "UPDATE nodes SET state='runnable', lease_id=NULL, worker_id=NULL, lease_expires_at=NULL, updated_at=? " +
+        "WHERE state='leased' AND lease_expires_at <= ?",
+    ).run(now, now);
+    for (const e of expired) {
+      this.recordDiag(e.epoch, e.node_key, null, "lease_end", e.lease_id, e.worker_id, e.attempt, "expired",
+        { expiredAt: e.lease_expires_at }, now);
+    }
   }
 
   // ------------------------------------------------------------- operations
@@ -294,8 +421,9 @@ export class Store {
           }
 
           this.prep("INSERT INTO request_roots(request_id, node_key) VALUES(?, ?)").run(requestId, key);
-          this.changeRetain(key, +1);
+          this.changeRetain(key, +1, now);
           node = this.getNode(key)!;
+          this.openRequestWindow(requestId, node.epoch);
           const state: RequestState = node.state === "runnable" || node.state === "leased" ? "running" : "queued";
           if (state === "running") {
             this.prep("UPDATE requests SET state='running' WHERE request_id=?").run(requestId);
@@ -335,10 +463,14 @@ export class Store {
           this.prep(
             "UPDATE requests SET state='cancelled', finished_at=?, seq=? WHERE request_id=?",
           ).run(now, seq, requestId);
+          // The request's diagnostic window closes here: the cascade below
+          // (and anything the computation does afterwards) is no longer part
+          // of this request's timeline.
+          this.closeRequestWindow(requestId);
           // The request stops retaining its root; cascade may deactivate
           // computations that nobody else needs.
           this.prep("DELETE FROM request_roots WHERE request_id=?").run(requestId);
-          this.changeRetain(req.key, -1);
+          this.changeRetain(req.key, -1, now);
         }
         return this.writeOp(opId, "cancel", seq, now, { requestId, state });
       }),
@@ -353,11 +485,11 @@ export class Store {
   async expireLeases(now: number): Promise<number> {
     return this.locked(() =>
       this.tx(() => {
-        const res = this.prep(
-          "UPDATE nodes SET state='runnable', lease_id=NULL, worker_id=NULL, lease_expires_at=NULL, updated_at=? " +
-            "WHERE state='leased' AND lease_expires_at <= ?",
-        ).run(now, now);
-        return res.changes;
+        const before = this.prep(
+          "SELECT COUNT(*) AS n FROM nodes WHERE state='leased' AND lease_expires_at <= ?",
+        ).get(now) as { n: number };
+        this.reclaimExpiredLeases(now);
+        return before.n;
       }),
     );
   }
@@ -375,10 +507,7 @@ export class Store {
       this.tx(() => {
         // Opportunistic expiry: bounded by leased rows only, independent of
         // historical request/op volume.
-        this.prep(
-          "UPDATE nodes SET state='runnable', lease_id=NULL, worker_id=NULL, lease_expires_at=NULL, updated_at=? " +
-            "WHERE state='leased' AND lease_expires_at <= ?",
-        ).run(now, now);
+        this.reclaimExpiredLeases(now);
 
         const pick = this.prep(
           "SELECT node_key FROM nodes WHERE state='runnable' ORDER BY created_at, node_key LIMIT 1",
@@ -398,6 +527,8 @@ export class Store {
         ).run(pick.node_key);
 
         const node = this.getNode(pick.node_key)!;
+        this.recordDiag(node.epoch, node.node_key, seq, "lease", leaseId, workerId, node.attempt, null,
+          { expiresAt }, now);
         const childRows = this.prep(
           `SELECT c.node_key AS k, c.result AS r FROM edges e
              JOIN nodes c ON c.node_key = e.child_key
@@ -421,6 +552,46 @@ export class Store {
     );
   }
 
+  /**
+   * Register that the lease holder actually started executing. The worker
+   * must wait for this receipt before doing any work. Retrying with the same
+   * opId after a lost response replays the original receipt, and even a
+   * fresh opId cannot record a second confirmation for the same lease — one
+   * lease gets exactly one work-start event, regardless of how many requests
+   * share the computation.
+   */
+  async start(
+    opId: string,
+    leaseId: number,
+    nodeKey: string,
+    now: number,
+  ): Promise<ReceiptEnvelope<{ nodeKey: string; leaseId: number; state: NodeState; recorded: boolean }>> {
+    return this.locked(() =>
+      this.tx(() => {
+        const existing = this.getOpRow(opId);
+        if (existing) return this.envelopeFromRow(existing);
+        this.assertValidLease(nodeKey, leaseId, now);
+
+        const seq = this.nextSeq();
+        const node = this.getNode(nodeKey)!;
+        const prior = this.prep(
+          "SELECT id FROM diag_events WHERE epoch=? AND kind='start' AND lease_id=? LIMIT 1",
+        ).get(node.epoch, leaseId);
+        let recorded = false;
+        if (!prior) {
+          this.recordDiag(node.epoch, nodeKey, seq, "start", leaseId, node.worker_id, node.attempt, null, null, now);
+          recorded = true;
+        }
+        return this.writeOp(opId, "start", seq, now, {
+          nodeKey,
+          leaseId,
+          state: "leased" as NodeState,
+          recorded,
+        });
+      }),
+    );
+  }
+
   /** Complete a leased computation, either successfully or with a failure. */
   async complete(
     opId: string,
@@ -436,6 +607,21 @@ export class Store {
         this.assertValidLease(nodeKey, leaseId, now);
 
         const seq = this.nextSeq();
+        // Record the lease end before finalizing dependents, so their
+        // diagnostic windows close with this event included.
+        const leased = this.getNode(nodeKey)!;
+        this.recordDiag(
+          leased.epoch,
+          nodeKey,
+          seq,
+          "lease_end",
+          leaseId,
+          leased.worker_id,
+          leased.attempt,
+          outcome.ok ? "completed" : "failed",
+          outcome.ok ? null : { code: outcome.error.code, message: outcome.error.message },
+          now,
+        );
         if (outcome.ok) {
           this.succeedNode(nodeKey, outcome.result, now);
         } else {
@@ -475,6 +661,9 @@ export class Store {
         if (existing) return this.envelopeFromRow(existing);
         this.assertValidLease(nodeKey, leaseId, now);
         const seq = this.nextSeq();
+        const node = this.getNode(nodeKey)!;
+        this.recordDiag(node.epoch, nodeKey, seq, "lease_end", leaseId, node.worker_id, node.attempt,
+          "abandoned", { reason }, now);
         this.prep(
           "UPDATE nodes SET state='runnable', lease_id=NULL, worker_id=NULL, lease_expires_at=NULL, updated_at=? WHERE node_key=?",
         ).run(now, nodeKey);
@@ -522,6 +711,9 @@ export class Store {
             message: `declaring children ${[...reachesParent].join(", ")} would create a dependency cycle through ${parentKey}`,
             detail: { parent: parentKey, cyclicChildren: [...reachesParent] },
           };
+          const leased = this.getNode(parentKey)!;
+          this.recordDiag(leased.epoch, parentKey, seq, "lease_end", leaseId, leased.worker_id,
+            leased.attempt, "failed", error, now);
           this.failNode(parentKey, error, now);
           return this.writeOp(opId, "declare", seq, now, {
             nodeKey: parentKey,
@@ -537,8 +729,11 @@ export class Store {
           const inserted = this.prep(
             "INSERT OR IGNORE INTO edges(parent_key, child_key) VALUES(?, ?)",
           ).run(parentKey, child);
-          if (inserted.changes > 0) this.changeRetain(child, +1);
+          if (inserted.changes > 0) this.changeRetain(child, +1, now);
         }
+        const leased = this.getNode(parentKey)!;
+        this.recordDiag(leased.epoch, parentKey, seq, "lease_end", leaseId, leased.worker_id,
+          leased.attempt, "declared", { children: childKeys }, now);
         this.prep(
           "UPDATE nodes SET state='waiting', lease_id=NULL, worker_id=NULL, lease_expires_at=NULL, updated_at=? WHERE node_key=?",
         ).run(now, parentKey);
@@ -561,6 +756,37 @@ export class Store {
     return this.locked(() => {
       const row = this.getRequestRow(requestId);
       return row ? this.requestView(row) : null;
+    });
+  }
+
+  /**
+   * Per-request diagnostic timeline: every lease grant, work-start
+   * confirmation and lease end (with its reason) that became effective while
+   * this request depended on the shared computation, in real commit order.
+   * Reads only the request's own window rows and the matching event range —
+   * never scans unrelated history.
+   */
+  async getRequestDiag(requestId: string): Promise<RequestDiagView | null> {
+    return this.locked(() => {
+      const req = this.getRequestRow(requestId);
+      if (!req) return null;
+      const windows = this.prep(
+        "SELECT epoch, from_id, to_id FROM request_windows WHERE request_id=? ORDER BY epoch",
+      ).all(requestId) as { epoch: number; from_id: number; to_id: number | null }[];
+      const events: DiagEvent[] = [];
+      for (const w of windows) {
+        const rows = this.prep(
+          "SELECT * FROM diag_events WHERE epoch=? AND id>=? AND (? IS NULL OR id<=?) ORDER BY id",
+        ).all(w.epoch, w.from_id, w.to_id, w.to_id) as Row[];
+        for (const r of rows) events.push(this.diagEventView(r));
+      }
+      events.sort((a, b) => a.id - b.id);
+      return {
+        requestId,
+        key: req.key as string,
+        state: req.state as RequestState,
+        events,
+      };
     });
   }
 
@@ -627,11 +853,13 @@ export class Store {
       ).get(...ACTIVE_REQUEST_STATES) as { n: number };
       const nodes = this.prep("SELECT COUNT(*) AS n FROM nodes").get() as { n: number };
       const ops = this.prep("SELECT COUNT(*) AS n FROM ops").get() as { n: number };
+      const diagEvents = this.prep("SELECT COUNT(*) AS n FROM diag_events").get() as { n: number };
       return {
         requests: requests.n,
         activeRequests: activeRequests.n,
         activeNodes: nodes.n,
         ops: ops.n,
+        diagEvents: diagEvents.n,
       };
     });
   }
@@ -643,11 +871,14 @@ export class Store {
   }
 
   private insertNode(key: string, payload: Result, now: number): void {
+    // Every (re)build of a key is a fresh computation instance, so events of
+    // a later same-key attempt can never leak into an old request's window.
+    const epoch = this.nextEpochId();
     this.prep(
       `INSERT INTO nodes(node_key, state, retain, payload, result, error, lease_id, worker_id,
-         lease_expires_at, attempt, created_at, updated_at)
-       VALUES(?, 'runnable', 0, ?, NULL, NULL, NULL, NULL, NULL, 0, ?, ?)`,
-    ).run(key, payload === null ? null : JSON.stringify(payload), now, now);
+         lease_expires_at, attempt, epoch, created_at, updated_at)
+       VALUES(?, 'runnable', 0, ?, NULL, NULL, NULL, NULL, NULL, 0, ?, ?, ?)`,
+    ).run(key, payload === null ? null : JSON.stringify(payload), epoch, now, now);
   }
 
   /**
@@ -655,7 +886,7 @@ export class Store {
    * releases everything it was connected to, iteratively, inside one tx.
    * Only active-graph rows are ever touched.
    */
-  private changeRetain(key: string, delta: number): void {
+  private changeRetain(key: string, delta: number, now: number): void {
     const stack: { key: string; delta: number }[] = [{ key, delta }];
     while (stack.length > 0) {
       const item = stack.pop()!;
@@ -670,6 +901,13 @@ export class Store {
         throw new Error(`invariant: retain of ${item.key} went negative`);
       }
       // retain === 0: nobody needs this computation anymore.
+      if (node.state === "leased") {
+        // A worker still holds the lease: record why it ends. Dependents
+        // already detached (their windows are closed), so this event is pure
+        // epoch history.
+        this.recordDiag(node.epoch, node.node_key, null, "lease_end", node.lease_id, node.worker_id,
+          node.attempt, "invalidated", { cause: "no remaining dependent" }, now);
+      }
       this.prep("DELETE FROM request_roots WHERE node_key=?").run(item.key);
       const parents = this.prep("SELECT parent_key FROM edges WHERE child_key=?").all(item.key) as {
         parent_key: string;
@@ -752,7 +990,7 @@ export class Store {
       for (const p of parents) failing.push(p.parent_key);
     }
     // Terminal requests no longer retain their roots; cascade deactivation.
-    for (const rootKey of finalizedRoots) this.changeRetain(rootKey, -1);
+    for (const rootKey of finalizedRoots) this.changeRetain(rootKey, -1, now);
   }
 
   private succeedNode(key: string, result: Result, now: number): void {
@@ -764,7 +1002,7 @@ export class Store {
     }[];
     for (const r of roots) this.finalizeRequest(r.request_id, "succeeded", now, result, null);
     this.tryResumeParentsOf(key, now);
-    for (const r of roots) this.changeRetain(key, -1);
+    for (const r of roots) this.changeRetain(key, -1, now);
   }
 
   /** Resume every waiting parent whose children have all succeeded. */
@@ -806,6 +1044,7 @@ export class Store {
       requestId,
     );
     if (state !== "running" && state !== "queued") {
+      this.closeRequestWindow(requestId);
       this.prep("DELETE FROM request_roots WHERE request_id=?").run(requestId);
     }
   }
@@ -862,6 +1101,22 @@ export class Store {
       createdAt: row.created_at as number,
       finishedAt: (row.finished_at as number | null) ?? null,
       seq: row.seq as number,
+    };
+  }
+
+  private diagEventView(row: Row): DiagEvent {
+    return {
+      id: row.id as number,
+      seq: (row.seq as number | null) ?? null,
+      kind: row.kind as DiagEvent["kind"],
+      nodeKey: row.node_key as string,
+      epoch: row.epoch as number,
+      leaseId: (row.lease_id as number | null) ?? null,
+      workerId: (row.worker_id as string | null) ?? null,
+      attempt: (row.attempt as number | null) ?? null,
+      reason: (row.reason as string | null) ?? null,
+      detail: parseJson(row.detail as string | null),
+      at: row.created_at as number,
     };
   }
 }

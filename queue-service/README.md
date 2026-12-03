@@ -24,6 +24,14 @@ the built-in `node:sqlite` storage engine.
   same key later starts a fresh computation.
 - Leases have a TTL: after timeout another process may take over, and only the
   currently valid lease may commit new progress.
+- A worker registers **work-start** and executes only after the registration
+  receipt arrives; a retried registration after a lost response is recorded
+  exactly once. Every lease grant, work-start confirmation and lease end (with
+  its reason) is queryable **per request** as a diagnostic timeline in real
+  commit order — covering only the period the request actually depended on the
+  shared computation, still available after cancellation, computation
+  reclamation or a service restart, and never mixed with a later same-key
+  rebuild.
 - Every mutation is serialized and stamped with a monotonic `seq`, so all
   receipts and query results are explainable by one real commit order.
 - Progress is durable: restart restores it, and retrying an operation with the
@@ -41,7 +49,7 @@ the built-in `node:sqlite` storage engine.
 ## Layout
 
 ```
-src/store.ts    SQLite-backed state machine (graph, leases, retainers, receipts)
+src/store.ts    SQLite-backed state machine (graph, leases, retainers, receipts, diagnostics)
 src/server.ts   HTTP queue service (single owner of the database)
 src/worker.ts   independent worker process; drives everything over HTTP
 fixtures/*.json declarative computation behaviors used by the tests
@@ -140,9 +148,29 @@ Pass the tuple back as `cursorSeq` and `cursorRequestId` to fetch the next page.
 // cancels when active; returns the terminal state unchanged if already finished
 ```
 
+**Per-request diagnostics** — `GET /requests/:requestId/diag`
+```jsonc
+{ requestId, key, state,
+  events: [ { id, seq, kind: "lease"|"start"|"lease_end", nodeKey, epoch,
+              leaseId, workerId, attempt, reason, detail, at }, ... ] }
+```
+Every lease grant, work-start confirmation and lease end that became effective
+**while this request depended on the shared computation**, in the order the
+service committed them (`id` order; `seq` is the enclosing op's commit seq,
+`null` for sweep/cascade events). `reason` is one of `completed`, `failed`,
+`abandoned`, `declared`, `expired`, `invalidated`. The timeline survives
+cancellation, computation reclamation and restarts; a same-key rebuild runs
+under a fresh `epoch` and never leaks into this request's events. 404
+`NOT_FOUND` for unknown requests.
+```jsonc
+// e.g. a lease timeout followed by a worker takeover reads:
+// lease(w1, attempt 1) → start(w1) → lease_end/expired
+//   → lease(w2, attempt 2) → start(w2) → lease_end/completed
+```
+
 **Fetch a raw operation receipt** — `GET /ops?opId=op-1` (404 `UNKNOWN_OP` if unknown)
 
-**Health / counters** — `GET /health` -> `{ ok, requests, activeRequests, activeNodes, ops }`
+**Health / counters** — `GET /health` -> `{ ok, requests, activeRequests, activeNodes, ops, diagEvents }`
 
 ### Worker endpoints
 
@@ -154,6 +182,19 @@ Pass the tuple back as `cursorSeq` and `cursorRequestId` to fetch the next page.
 ```
 Expired leases are reclaimed to `runnable` first (also by a periodic sweep), so
 a timed-out lease can be stolen. `attempt` increments on each lease.
+
+**Start work (register execution)** — `POST /worker/start`
+```jsonc
+{ "opId": "op-3", "leaseId": 7, "nodeKey": "k" }
+// 200 { seq, opId, kind:"start", replay:false,
+//       receipt:{ nodeKey, leaseId, state:"leased", recorded:true } }
+// 409 LEASE_OBSOLETE if the token is unknown, no longer current, or expired
+```
+The worker calls this before executing and proceeds only once the receipt
+arrives. Retrying with the same `opId` after a lost response replays the
+original receipt; even a fresh `opId` cannot record a second confirmation for
+the same lease (`recorded:false`), so one lease produces exactly one
+work-start event no matter how many requests share the computation.
 
 **Complete** — `POST /worker/complete`
 ```jsonc
@@ -199,6 +240,25 @@ a failure propagates up the graph, failing every dependent top-level request.
   the number of historical rows (verified by `EXPLAIN QUERY PLAN` and a 20k-row
   history scenario in the test suite).
 
+## How diagnostics stay O(1) per event
+
+- `diag_events` holds one row per lease-lifecycle fact **per computation
+  instance** — never one row per sharing request. A single work-start
+  registration inserts exactly one event row (plus its `ops` receipt) no
+  matter how many requests depend on the computation.
+- Each node (re)build gets a fresh `epoch`, so a same-key rebuild's events can
+  never leak into an old request's timeline.
+- `request_windows` maps a request to its epoch with a `[from_id, to_id]`
+  slice: opened when the request attaches (later events become visible),
+  closed when it succeeds, fails or is cancelled (later events — including
+  the deactivation cascade — stay invisible). One row per request, written
+  only at attach/detach.
+- `GET /requests/:id/diag` reads the request's window row via the primary key
+  and the matching event range via `idx_diag_epoch` — it never scans unrelated
+  history (verified by `EXPLAIN QUERY PLAN` in the test suite).
+- Both tables are plain history: they survive cancellation, node reclamation
+  and restarts, and are never read by the lease/cancel hot path.
+
 ## Concurrency and ordering model
 
 The service is one process and the sole database writer. Every mutation runs in
@@ -216,11 +276,12 @@ npm test            # node bin/run-ts.js test/harness.ts
 
 Spawns real queue servers and real independent worker processes (including
 hard-killed and replacement workers), and prints readable PASS/FAIL output for
-nine scenarios covering the happy path with one worker, same-key sharing,
+ten scenarios covering the happy path with one worker, same-key sharing,
 cycles, cancellation, lease takeover and stale-token rejection, idempotency and
-concurrency, restart durability, crash/flaky recovery, and capacity plus
-history-independent performance. It finishes in well under 80 seconds
-(typically ~15 seconds on Node 22).
+concurrency, restart durability, crash/flaky recovery, capacity plus
+history-independent performance, and the per-request diagnostics timeline
+(mid-join windows, cancel/rebuild isolation, worker takeover, restart). It
+finishes in well under 80 seconds (typically ~25 seconds on Node 22).
 
 Seed a large finished history on demand:
 

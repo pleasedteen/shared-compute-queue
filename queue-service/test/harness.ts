@@ -633,6 +633,160 @@ async function scenario9_WorkerCrashAndFlaky(url: string, dir: string): Promise<
   }
 }
 
+/** Compact shape of a diag timeline: "lease" | "start" | "end:<reason>". */
+function diagShape(events: any[]): string[] {
+  return events.map((e) => (e.kind === "lease_end" ? `end:${e.reason}` : e.kind));
+}
+
+async function scenario10_DiagTimeline(): Promise<void> {
+  header("diagnostics: per-request lease timeline — mid-join, cancel, takeover");
+  // Dedicated server so a mid-scenario restart disturbs nothing else.
+  const dir = await mkdtemp(path.join(tmpdir(), "compute-queue-diag-"));
+  let srv = await startServer(dir, { MAX_ACTIVE_REQUESTS: "8" });
+  const url = () => srv.url;
+  try {
+    // ---- Phase 1: manual lease drive — work-start registration + takeover --
+    const rT = await submit(url(), ["diag-take"], newOpId("diag-take"));
+    const reqT = rT.body.receipt.items[0].requestId;
+    const lease1 = await call(url(), "/worker/lease", { workerId: "diag-w1", ttlMs: 400 });
+    check("first lease acquired", lease1.status === 200 && lease1.body.lease?.nodeKey === "diag-take", lease1.body);
+    const l1 = lease1.body.lease;
+
+    const startOp = newOpId("diag-start");
+    const s1 = await call(url(), "/worker/start", { opId: startOp, leaseId: l1.leaseId, nodeKey: l1.nodeKey });
+    check("work-start registered", s1.status === 200 && s1.body.receipt.recorded === true, s1.body);
+    const s1retry = await call(url(), "/worker/start", { opId: startOp, leaseId: l1.leaseId, nodeKey: l1.nodeKey });
+    check("lost-receipt retry replays original receipt", s1retry.body.replay === true && s1retry.body.seq === s1.body.seq, s1retry.body);
+    const s1dup = await call(url(), "/worker/start", { opId: newOpId("diag-start-dup"), leaseId: l1.leaseId, nodeKey: l1.nodeKey });
+    check("same lease never records a second confirmation", s1dup.status === 200 && s1dup.body.receipt.recorded === false, s1dup.body);
+
+    await sleep(700); // lease1 (ttl 400ms) expires; the sweep reclaims it
+    const lease2 = await call(url(), "/worker/lease", { workerId: "diag-w2", ttlMs: 4000 });
+    check("expired lease taken over by another worker", lease2.status === 200 && lease2.body.lease.leaseId !== l1.leaseId, lease2.body);
+    const l2 = lease2.body.lease;
+    const staleStart = await call(url(), "/worker/start", { opId: newOpId("diag-stale-start"), leaseId: l1.leaseId, nodeKey: l1.nodeKey });
+    check("stale lease cannot register work-start", staleStart.status === 409 && staleStart.body.error.code === "LEASE_OBSOLETE", staleStart.body);
+    await call(url(), "/worker/start", { opId: newOpId("diag-start2"), leaseId: l2.leaseId, nodeKey: l2.nodeKey });
+    const doneT = await call(url(), "/worker/complete", {
+      opId: newOpId("diag-complete"), leaseId: l2.leaseId, nodeKey: l2.nodeKey,
+      outcome: { ok: true, result: { took: true } },
+    });
+    check("takeover lease commits", doneT.status === 200, doneT.body);
+    const viewT = await waitForRequest(url(), reqT);
+    check("taken-over request succeeded", viewT.state === "succeeded", viewT);
+
+    const diagT = (await get(url(), `/requests/${reqT}/diag`)).body;
+    check("takeover timeline in real commit order",
+      eq(diagShape(diagT.events), ["lease", "start", "end:expired", "lease", "start", "end:completed"]),
+      diagShape(diagT.events));
+    check("exactly one start per lease (lost receipt recorded once)",
+      diagT.events.filter((e: any) => e.kind === "start").length === 2, diagT.events);
+    check("events name worker and attempt",
+      diagT.events[0].workerId === "diag-w1" && diagT.events[0].attempt === 1
+        && diagT.events[3].workerId === "diag-w2" && diagT.events[3].attempt === 2, diagT.events);
+
+    // ---- Phase 2: mid-join a shared sub-computation ------------------------
+    const worker = startWorker(url(), "diag.json", "w-diag");
+    let reqA = "", reqC = "", diagAFirst: any = null, diagCFirst: any = null;
+    try {
+      const rA = await submit(url(), ["diag-root"], newOpId("diag-root"));
+      reqA = rA.body.receipt.items[0].requestId;
+      // Wait until the shared child is leased AND its work-start is committed
+      // (worker registers start right after leasing; the child sleeps 2s).
+      await waitForLeased(url(), "diag-shared");
+      await sleep(400);
+      // Three independent requests join the in-flight shared computation.
+      const joins = await Promise.all([0, 1, 2].map(() => submit(url(), ["diag-shared"], newOpId("diag-join"))));
+      const joinIds = joins.map((j) => j.body.receipt.items[0].requestId);
+
+      const viewA = await waitForRequest(url(), reqA, 15000);
+      const childrenA: any = viewA.result?.children ?? {};
+      check("root succeeded via shared sub-computation",
+        viewA.state === "succeeded" && viewA.result?.node === "diag-root"
+          && childrenA["diag-shared"]?.shared === 1 && childrenA["diag-leaf"] === 5
+          && Object.keys(childrenA).length === 2,
+        viewA);
+      const joinViews = await Promise.all(joinIds.map((id) => waitForRequest(url(), id)));
+      check("mid-join requests all reused the shared result",
+        joinViews.every((v) => v.state === "succeeded" && eq(v.result, { shared: 1 })), joinViews);
+
+      const diagJoin = (await get(url(), `/requests/${joinIds[0]}/diag`)).body;
+      check("mid-join sees only events from its own dependency window",
+        eq(diagShape(diagJoin.events), ["end:completed"]), diagJoin.events);
+      check("mid-join events belong to the shared computation",
+        diagJoin.events.every((e: any) => e.nodeKey === "diag-shared"), diagJoin.events);
+
+      const diagA = (await get(url(), `/requests/${reqA}/diag`)).body;
+      diagAFirst = diagA.events;
+      check("root timeline shows declare-pause and resume in order",
+        eq(diagShape(diagA.events), ["lease", "start", "end:declared", "lease", "start", "end:completed"]),
+        diagShape(diagA.events));
+
+      // ---- Phase 3: cancel, then rebuild the same key ----------------------
+      const rC = await submit(url(), ["diag-slow"], newOpId("diag-slow"));
+      reqC = rC.body.receipt.items[0].requestId;
+      // Wait until the worker's work-start is actually committed.
+      const deadline = Date.now() + 8000;
+      let started = false;
+      while (Date.now() < deadline) {
+        const d = (await get(url(), `/requests/${reqC}/diag`)).body;
+        if (d.events.some((e: any) => e.kind === "start")) { started = true; break; }
+        await sleep(60);
+      }
+      check("work-start visible while leased", started);
+      const cancelC = await call(url(), "/cancel", { opId: newOpId("diag-cancel"), requestId: reqC });
+      check("cancel accepted", cancelC.status === 200 && cancelC.body.receipt.state === "cancelled", cancelC.body);
+      const diagC = (await get(url(), `/requests/${reqC}/diag`)).body;
+      diagCFirst = diagC.events;
+      check("cancelled request keeps exactly its pre-cancel window",
+        eq(diagShape(diagC.events), ["lease", "start"]), diagShape(diagC.events));
+
+      // Same key rebuilds as a fresh computation instance.
+      const rC2 = await submit(url(), ["diag-slow"], newOpId("diag-slow-2"));
+      const viewC2 = await waitForRequest(url(), rC2.body.receipt.items[0].requestId, 15000);
+      check("rebuilt same key succeeds", viewC2.state === "succeeded", viewC2);
+      const diagC2 = (await get(url(), `/requests/${rC2.body.receipt.items[0].requestId}/diag`)).body;
+      check("rebuild has its own full timeline",
+        eq(diagShape(diagC2.events), ["lease", "start", "end:completed"]), diagShape(diagC2.events));
+      const diagCAfter = (await get(url(), `/requests/${reqC}/diag`)).body;
+      check("rebuild attempts never leak into the old request",
+        eq(diagCAfter.events, diagCFirst), diagCAfter.events);
+      await waitForEmpty(url(), 15000);
+    } finally {
+      await worker.stop();
+    }
+
+    // ---- Phase 4: restart — timelines survive ------------------------------
+    await srv.handle.stop();
+    srv = await startServer(dir, { MAX_ACTIVE_REQUESTS: "8" });
+    const diagT2 = (await get(url(), `/requests/${reqT}/diag`)).body;
+    check("takeover timeline queryable after restart", eq(diagT2.events, diagT.events));
+    const diagA2 = (await get(url(), `/requests/${reqA}/diag`)).body;
+    check("shared-computation timeline queryable after restart", eq(diagA2.events, diagAFirst));
+    const diagC3 = (await get(url(), `/requests/${reqC}/diag`)).body;
+    check("cancelled request timeline queryable after restart", eq(diagC3.events, diagCFirst));
+    await srv.handle.stop();
+
+    // ---- Phase 5: storage shape — O(1) per registration, indexed queries ---
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(srv.dbPath, { readOnly: true });
+    const sharedEvents = db.prepare("SELECT COUNT(*) AS n FROM diag_events WHERE node_key='diag-shared'").get() as { n: number };
+    check("one registration adds O(1) rows despite 3 sharing requests", sharedEvents.n === 3, sharedEvents);
+    const sharedEpoch = (db.prepare("SELECT epoch FROM diag_events WHERE node_key='diag-shared' LIMIT 1").get() as { epoch: number }).epoch;
+    const windows = db.prepare("SELECT COUNT(*) AS n FROM request_windows WHERE epoch=?").get(sharedEpoch) as { n: number };
+    check("one window row per dependent request", windows.n === 3, windows);
+    const winPlan = db.prepare("EXPLAIN QUERY PLAN SELECT * FROM request_windows WHERE request_id='req_x'").all();
+    check("window lookup uses primary-key index, no scan",
+      JSON.stringify(winPlan).includes("SEARCH") && !JSON.stringify(winPlan).includes("SCAN"), winPlan);
+    const evPlan = db.prepare("EXPLAIN QUERY PLAN SELECT * FROM diag_events WHERE epoch=1 AND id>=1 AND id<=5 ORDER BY id").all();
+    check("event range query uses epoch index", JSON.stringify(evPlan).includes("idx_diag_epoch"), evPlan);
+    db.close();
+  } finally {
+    await srv.handle.stop().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 // --------------------------------------------------------------------- main
 
 async function main(): Promise<void> {
@@ -667,6 +821,7 @@ async function main(): Promise<void> {
     server = await startServer(main2Dir, { MAX_ACTIVE_REQUESTS: "8" });
     await scenario9_WorkerCrashAndFlaky(server.url, crashDir);
     await scenario8_CapacityAndHistory();
+    await scenario10_DiagTimeline();
   } catch (err) {
     failures++;
     console.log(C.red("\nFATAL: " + (err instanceof Error ? err.stack : String(err))));

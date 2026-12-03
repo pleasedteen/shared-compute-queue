@@ -3,6 +3,10 @@
 // SQLite database directly - everything goes through the HTTP API, so the
 // queue service remains the single owner of committed state.
 //
+// Before executing a lease the worker registers work-start (POST
+// /worker/start) and proceeds only after the registration receipt arrives;
+// the deterministic opId makes a retried registration apply exactly once.
+//
 // Fixture behavior per node key (falling back to "*"):
 //   { "type": "value",  "result": <json> }
 //   { "type": "fail",   "code": "X", "message": "m" }
@@ -111,6 +115,22 @@ function opIdFor(lease: Lease, action: string): string {
 async function handleLease(lease: Lease): Promise<void> {
   const b = behaviorFor(lease.nodeKey);
   log("leased", { node: lease.nodeKey, attempt: lease.attempt, behavior: b.type });
+
+  // Register work-start and wait for the receipt before executing anything.
+  // A retried POST after a lost response replays the original receipt, so the
+  // confirmation is recorded exactly once for this lease.
+  const start = await api("/worker/start", {
+    opId: opIdFor(lease, "start"),
+    leaseId: lease.leaseId,
+    nodeKey: lease.nodeKey,
+  });
+  if (start.status !== 200) {
+    // No registration receipt (e.g. the lease is already obsolete): the lease
+    // holder must not execute — a takeover or invalidation is in progress.
+    log("start-rejected", { node: lease.nodeKey, status: start.status, error: start.body?.error?.code });
+    return;
+  }
+  log("start-registered", { node: lease.nodeKey, leaseId: lease.leaseId, replay: start.body?.replay === true });
 
   if (b.type === "fanout" && Object.keys(lease.childResults).length === 0) {
     // First visit: declare the whole sub-group atomically and pause.

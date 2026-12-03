@@ -1,0 +1,6 @@
+{
+  "diag-root":   { "type": "fanout", "childKeys": ["diag-shared", "diag-leaf"], "aggregate": "object" },
+  "diag-shared": { "type": "sleep", "ms": 2000, "result": { "shared": 1 } },
+  "diag-leaf":   { "type": "value", "result": 5 },
+  "diag-slow":   { "type": "sleep", "ms": 1500, "result": { "slow": true } }
+}
