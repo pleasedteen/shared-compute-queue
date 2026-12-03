@@ -20,7 +20,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { ErrorCodes } from "./types.ts";
 import type {
-  LeaseView,
+  LeaseAllocation,
   NodeState,
   ReceiptEnvelope,
   RequestState,
@@ -63,6 +63,22 @@ const ACTIVE_REQUEST_STATES_SQL = ACTIVE_REQUEST_STATES.map(() => "?").join(",")
 
 function sha16(input: string): string {
   return createHash("sha256").update(input).digest("hex").slice(0, 16);
+}
+
+function sha256(input: string): string {
+  return createHash("sha256").update(input).digest("hex");
+}
+
+/** Shape persisted in `ops.receipt` for a lease allocation (kind "lease"). */
+interface StoredLeaseReceipt {
+  workerId: string;
+  nodeKey: string;
+  leaseId: number;
+  payload: Result | null;
+  attempt: number;
+  expiresAt: number;
+  /** Content hash of the child-result snapshot, or null when there are none. */
+  childResultsHash: string | null;
 }
 
 function parseJson<T>(text: string | null): T | null {
@@ -154,6 +170,14 @@ export class Store {
         PRIMARY KEY (request_id, node_key)
       );
       CREATE INDEX IF NOT EXISTS idx_roots_node ON request_roots(node_key);
+      -- Durable resume inputs for replayed lease allocations. Content
+      -- addressed: identical child-result groups are stored once no matter
+      -- how many times the same parent is handed out again.
+      CREATE TABLE IF NOT EXISTS child_snapshots (
+        data_hash TEXT PRIMARY KEY,
+        payload TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
     `);
     const meta = this.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as
       | { value: string }
@@ -365,14 +389,31 @@ export class Store {
   /**
    * Lease the next runnable computation. Expired leases are reclaimed first.
    * Returns null when the active graph currently has nothing runnable.
+   *
+   * When `opId` is supplied the allocation is persisted (with the exact lease
+   * token, deadline, attempt number and resume inputs). Retrying the same
+   * `opId` after the HTTP response was lost returns the original allocation
+   * instead of taking another lease; one opId maps to at most one allocation.
    */
   async lease(
     workerId: string,
     ttlMs: number,
     now: number,
-  ): Promise<{ seq: number; lease: LeaseView } | null> {
+    opId?: string | null,
+  ): Promise<LeaseAllocation | null> {
     return this.locked(() =>
       this.tx(() => {
+        const existing = opId ? this.getOpRow(opId) : undefined;
+        if (existing) {
+          if (existing.kind !== "lease") {
+            throw new StoreError(
+              ErrorCodes.BAD_REQUEST,
+              `opId ${opId} was already used for a ${existing.kind} operation`,
+            );
+          }
+          return this.replayLeaseAllocation(existing);
+        }
+
         // Opportunistic expiry: bounded by leased rows only, independent of
         // historical request/op volume.
         this.prep(
@@ -383,7 +424,10 @@ export class Store {
         const pick = this.prep(
           "SELECT node_key FROM nodes WHERE state='runnable' ORDER BY created_at, node_key LIMIT 1",
         ).get() as { node_key: string } | undefined;
-        if (!pick) return null;
+        if (!pick) {
+          // An empty poll never writes a durable receipt.
+          return null;
+        }
 
         const seq = this.nextSeq();
         const leaseId = this.nextLeaseId();
@@ -405,9 +449,27 @@ export class Store {
         ).all(pick.node_key) as { k: string; r: string | null }[];
         const childResults: Record<string, Result> = {};
         for (const row of childRows) childResults[row.k] = parseJson(row.r);
+        const childHash = opId && Object.keys(childResults).length > 0
+          ? this.storeChildSnapshot(childResults, now)
+          : null;
+
+        if (opId) {
+          const stored: StoredLeaseReceipt = {
+            workerId,
+            nodeKey: node.node_key,
+            leaseId,
+            payload: parseJson(node.payload),
+            attempt: node.attempt,
+            expiresAt,
+            childResultsHash: childHash,
+          };
+          this.writeOp(opId, "lease", seq, now, stored);
+        }
 
         return {
           seq,
+          opId: opId ?? null,
+          replay: false,
           lease: {
             leaseId,
             nodeKey: node.node_key,
@@ -419,6 +481,71 @@ export class Store {
         };
       }),
     );
+  }
+
+  /**
+   * Rebuild a previously returned allocation verbatim: same lease token,
+   * deadline, attempt count and resume inputs. Works after a service restart,
+   * after the node was taken over (the token is then obsolete) and after the
+   * active graph was cleaned up. Callers tell obsolescence apart with
+   * `leaseStatus` (or simply by having their commit rejected).
+   */
+  private replayLeaseAllocation(row: {
+    op_id: string;
+    seq: number;
+    receipt: string;
+  }): LeaseAllocation {
+    const stored = parseJson<StoredLeaseReceipt>(row.receipt);
+    if (!stored) {
+      throw new StoreError(ErrorCodes.BAD_REQUEST, `opId ${row.op_id} has an unreadable lease receipt`);
+    }
+    const childResults = stored.childResultsHash
+      ? this.loadChildSnapshot(stored.childResultsHash)
+      : {};
+    return {
+      seq: row.seq,
+      opId: row.op_id,
+      replay: true,
+      lease: {
+        leaseId: stored.leaseId,
+        nodeKey: stored.nodeKey,
+        payload: stored.payload,
+        attempt: stored.attempt,
+        childResults,
+        expiresAt: stored.expiresAt,
+      },
+    };
+  }
+
+  /**
+   * Live validity of a lease token. Returns false when the token is unknown,
+   * superseded by a takeover, or expired - exactly the states in which the
+   * worker must skip computing and stop submitting progress with it.
+   */
+  async leaseStatus(
+    nodeKey: string,
+    leaseId: number,
+    now: number,
+  ): Promise<{ valid: boolean; reason: string | null; nodeKey: string; leaseId: number }> {
+    return this.locked(() => this.leaseStatusUnlocked(nodeKey, leaseId, now));
+  }
+
+  private leaseStatusUnlocked(
+    nodeKey: string,
+    leaseId: number,
+    now: number,
+  ): { valid: boolean; reason: string | null; nodeKey: string; leaseId: number } {
+    const node = this.getNode(nodeKey);
+    if (!node) {
+      return { valid: false, reason: "NODE_INACTIVE", nodeKey, leaseId };
+    }
+    if (node.state !== "leased" || node.lease_id !== leaseId) {
+      return { valid: false, reason: "LEASE_SUPERSEDED", nodeKey, leaseId };
+    }
+    if (node.lease_expires_at !== null && node.lease_expires_at <= now) {
+      return { valid: false, reason: "LEASE_EXPIRED", nodeKey, leaseId };
+    }
+    return { valid: true, reason: null, nodeKey, leaseId };
   }
 
   /** Complete a leased computation, either successfully or with a failure. */
@@ -648,6 +775,27 @@ export class Store {
          lease_expires_at, attempt, created_at, updated_at)
        VALUES(?, 'runnable', 0, ?, NULL, NULL, NULL, NULL, NULL, 0, ?, ?)`,
     ).run(key, payload === null ? null : JSON.stringify(payload), now, now);
+  }
+
+  /**
+   * Persist a child-result group under its content hash so a replayed lease
+   * can restore the full resume input. Identical groups (the same parent
+   * handed out again with unchanged inputs) occupy exactly one row.
+   */
+  private storeChildSnapshot(childResults: Record<string, Result>, now: number): string {
+    const data = JSON.stringify(childResults);
+    const hash = sha256(data);
+    this.prep(
+      "INSERT OR IGNORE INTO child_snapshots(data_hash, payload, created_at) VALUES(?, ?, ?)",
+    ).run(hash, data, now);
+    return hash;
+  }
+
+  private loadChildSnapshot(hash: string): Record<string, Result> {
+    const row = this.prep("SELECT payload FROM child_snapshots WHERE data_hash=?").get(hash) as
+      | { payload: string }
+      | undefined;
+    return row ? (parseJson<Record<string, Result>>(row.payload) ?? {}) : {};
   }
 
   /**

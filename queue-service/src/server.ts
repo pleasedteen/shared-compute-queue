@@ -139,13 +139,26 @@ export function createApp(store: Store, leaseTtlMs: number): Server {
       if (req.method === "POST" && path === "/worker/lease") {
         const workerId = String(body.workerId ?? "");
         const ttl = Number(body.ttlMs ?? leaseTtlMs);
+        const opId = body.opId === undefined || body.opId === null ? null : String(body.opId);
+        if (opId === "") throw new StoreError(ErrorCodes.BAD_REQUEST, "opId must not be empty");
         if (!workerId) throw new StoreError(ErrorCodes.BAD_REQUEST, "workerId is required");
         if (!Number.isFinite(ttl) || ttl < 100) {
           throw new StoreError(ErrorCodes.BAD_REQUEST, "ttlMs must be a number >= 100");
         }
-        const out = await store.lease(workerId, ttl, now);
+        const out = await store.lease(workerId, ttl, now, opId);
+        // An empty poll writes nothing durable and returns no envelope.
         if (!out) return sendJson(res, 204, {});
         return sendJson(res, 200, out);
+      }
+
+      if (req.method === "POST" && path === "/worker/lease-status") {
+        const leaseId = Number(body.leaseId);
+        const nodeKey = String(body.nodeKey ?? "");
+        if (!Number.isInteger(leaseId) || !nodeKey) {
+          throw new StoreError(ErrorCodes.BAD_REQUEST, "leaseId and nodeKey are required");
+        }
+        const status = await store.leaseStatus(nodeKey, leaseId, now);
+        return sendJson(res, 200, status);
       }
 
       if (req.method === "POST" && path === "/worker/complete") {

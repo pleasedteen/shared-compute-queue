@@ -14,7 +14,9 @@ the built-in `node:sqlite` storage engine.
 - A worker can either submit a final result, or **atomically declare a whole
   group of sub-computations** and pause; sub-computations may derive further
   children. The parent is only re-leasable once every child has succeeded, and
-  the resumed lease carries the complete set of child results.
+  the resumed lease carries the complete set of child results. Resume inputs
+  are stored content-addressed, so repeatedly handing the same parent out
+  with unchanged inputs keeps **one** stored copy of the group.
 - A declaration that would introduce a dependency **cycle fails the originating
   computation immediately**, every top-level request that depends on it fails
   with the reason visible on query, and the capacity slots are released.
@@ -23,7 +25,17 @@ the built-in `node:sqlite` storage engine.
   need. A computation with no remaining request is invalidated at once; the
   same key later starts a fresh computation.
 - Leases have a TTL: after timeout another process may take over, and only the
-  currently valid lease may commit new progress.
+  currently valid lease may commit new progress. A worker that finds its
+  allocation obsolete (taken over, expired, or the graph cleaned up) **skips
+  the computation and polls again**; the stale token can never submit
+  progress.
+- Lease allocation is itself idempotent: a worker sends one `opId` per
+  acquisition intent and retries with it across lost responses. One `opId`
+  allocates at most one lease, so a response lost after the server committed
+  is replayed verbatim — same token, deadline, attempt number and resume
+  input. Replays survive a restart, a takeover and active-graph cleanup
+  because the allocation is stored in the receipt table. An empty poll
+  returns `204` and writes nothing durable.
 - Every mutation is serialized and stamped with a monotonic `seq`, so all
   receipts and query results are explainable by one real commit order.
 - Progress is durable: restart restores it, and retrying an operation with the
@@ -148,12 +160,24 @@ Pass the tuple back as `cursorSeq` and `cursorRequestId` to fetch the next page.
 
 **Lease** — `POST /worker/lease`
 ```jsonc
-{ "workerId": "w1", "ttlMs": 10000 }
-// 204 when nothing is runnable, otherwise:
-// 200 { seq, lease: { leaseId, nodeKey, payload, attempt, childResults, expiresAt } }
+{ "opId": "op-lease-1", "workerId": "w1", "ttlMs": 10000 }
+// 204 when nothing is runnable (nothing durable is written), otherwise:
+// 200 { seq, opId, replay, lease: { leaseId, nodeKey, payload, attempt,
+//                                  childResults, expiresAt } }
 ```
-Expired leases are reclaimed to `runnable` first (also by a periodic sweep), so
-a timed-out lease can be stolen. `attempt` increments on each lease.
+`opId` is optional (omitted keeps the old behaviour); when supplied, the
+allocation is persisted and retrying the **same** `opId` returns that
+allocation (`"replay": true`) instead of leasing another node. Expired leases
+are reclaimed to `runnable` first (also by a periodic sweep), so a timed-out
+lease can be stolen. `attempt` increments on each lease.
+
+**Lease status** — `POST /worker/lease-status`
+```jsonc
+{ "leaseId": 7, "nodeKey": "k" }
+// -> { valid, reason: null | "LEASE_SUPERSEDED" | "LEASE_EXPIRED" | "NODE_INACTIVE" }
+```
+Read-only probe the worker uses before computing: an obsolete allocation is
+skipped rather than executed and then rejected.
 
 **Complete** — `POST /worker/complete`
 ```jsonc
@@ -189,7 +213,8 @@ a failure propagates up the graph, failing every dependent top-level request.
 
 - `nodes` holds only computations currently needed; `edges` only active edges;
   `request_roots` links live requests to their roots. Finished history lives in
-  `requests` / `ops` and is never read by the hot path.
+  `requests` / `ops` and is never read by the hot path. `child_snapshots`
+  stores resume inputs content-addressed (one row per distinct group).
 - Each node has a `retain` counter = live requests rooted at it + incoming
   edges from active parents. When it reaches zero the node is deleted and the
   release cascades through the graph (cancellation, failure, and success all
@@ -206,7 +231,9 @@ The service is one process and the sole database writer. Every mutation runs in
 from the `meta` table. The resulting total order is exactly the order in which
 clients observe commits; receipts carry the `seq` so any interleaving can be
 reconstructed. Idempotent replays return the stored `seq` rather than taking a
-new one.
+new one. A replayed lease allocation is a pure read of the stored receipt: it
+never takes a new `seq` and never advances an attempt, so "the same op applied
+once" also holds for the worker's identity with which work was first claimed.
 
 ## Test command
 
@@ -216,11 +243,12 @@ npm test            # node bin/run-ts.js test/harness.ts
 
 Spawns real queue servers and real independent worker processes (including
 hard-killed and replacement workers), and prints readable PASS/FAIL output for
-nine scenarios covering the happy path with one worker, same-key sharing,
+thirteen scenarios covering the happy path with one worker, same-key sharing,
 cycles, cancellation, lease takeover and stale-token rejection, idempotency and
-concurrency, restart durability, crash/flaky recovery, and capacity plus
-history-independent performance. It finishes in well under 80 seconds
-(typically ~15 seconds on Node 22).
+concurrency, lost-response lease replay through a lossy proxy, allocation
+durability across restart/takeover/graph cleanup, resume-input dedup,
+crash/flaky recovery, and capacity plus history-independent performance. It
+finishes in well under 80 seconds (typically ~20 seconds on Node 22).
 
 Seed a large finished history on demand:
 

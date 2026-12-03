@@ -5,6 +5,7 @@
 // Target: readable PASS/FAIL output within 80 seconds.
 
 import { spawn, type ChildProcess } from "node:child_process";
+import { createServer } from "node:http";
 import { mkdtemp, mkdir, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -150,6 +151,49 @@ function startWorker(url: string, fixtureName: string, id: string, extra: Record
   }, id);
 }
 
+/**
+ * Proxy that can drop the response of the next N matching requests after the
+ * server has already committed the mutation. This is the "lost HTTP response"
+ * case: the server wrote the receipt, but the client never saw it and retries.
+ */
+interface LossyProxy {
+  url: string;
+  dropNext: (pathname: string, count?: number) => void;
+  close: () => Promise<void>;
+}
+
+async function startLossyProxy(target: string): Promise<LossyProxy> {
+  let drops: { pathname: string; count: number }[] = [];
+  const server = createServer(async (req, res) => {
+    const body: Buffer[] = [];
+    for await (const chunk of req) body.push(chunk as Buffer);
+    const pathname = (req.url || "/").split("?")[0];
+    const hit = drops.find((d) => d.pathname === pathname && d.count > 0);
+    const upstream = await fetch(`${target}${req.url}`, {
+      method: req.method,
+      headers: { "content-type": req.headers["content-type"] || "application/json" },
+      body: req.method === "GET" || req.method === "HEAD" ? undefined : Buffer.concat(body),
+    });
+    const text = await upstream.text();
+    if (hit) {
+      // Response already produced by the server; pretend the network lost it.
+      hit.count--;
+      await new Promise<void>((r) => setTimeout(r, 120));
+      req.socket.destroy();
+      return;
+    }
+    res.writeHead(upstream.status, { "content-type": "application/json" });
+    res.end(text);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    dropNext: (pathname, count = 1) => drops.push({ pathname, count }),
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
 // --------------------------------------------------------------- http client
 
 async function call(url: string, path: string, body: unknown): Promise<{ status: number; body: any }> {
@@ -160,6 +204,29 @@ async function call(url: string, path: string, body: unknown): Promise<{ status:
   });
   const text = await res.text();
   return { status: res.status, body: text ? JSON.parse(text) : {} };
+}
+
+/**
+ * Client-side view of a lost response: the transport error is swallowed and
+ * the identical request (same opId, same body) is retried. Mirrors the
+ * worker's own API retry loop.
+ */
+async function callRetry(
+  url: string,
+  path: string,
+  body: unknown,
+  attempts = 4,
+): Promise<{ status: number; body: any }> {
+  let lastErr: unknown;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await call(url, path, body);
+    } catch (err) {
+      lastErr = err;
+      await sleep(120);
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
 async function get(url: string, path: string): Promise<{ status: number; body: any }> {
@@ -633,6 +700,244 @@ async function scenario9_WorkerCrashAndFlaky(url: string, dir: string): Promise<
   }
 }
 
+/**
+ * Lost-response recovery. The server commits the mutation, the network drops
+ * the response, and the worker retries with the same opId. Every retried
+ * lease must restore the SAME allocation (one token, one attempt, one
+ * deadline) and still be usable to complete the work; the "same op" can
+ * never allocate twice.
+ */
+async function scenario10_LostLeaseResponse(url: string): Promise<void> {
+  header("lost responses: one opId allocates one lease, retries restore it verbatim");
+  const proxy = await startLossyProxy(url);
+  try {
+    // Concurrent duplicates of one acquisition opId (e.g. a client-side retry
+    // racing the original): exactly one allocation exists, every response
+    // names the same token, and the node is leased exactly once.
+    const r0 = await submit(url, ["concurrent-lease-node"], newOpId("lost-conc-submit"));
+    const concOp = newOpId("lost-conc-lease");
+    const dup = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        call(url, "/worker/lease", { opId: concOp, workerId: "w-lost", ttlMs: 3000 })),
+    );
+    check("concurrent duplicate lease requests yield one allocation",
+      dup.every((d) => eq(d.body.lease, dup[0].body.lease)) && new Set(dup.map((d) => d.body.seq)).size === 1,
+      dup.map((d) => d.body));
+    check("exactly one original, rest are replays",
+      dup.filter((d) => d.body.replay === false).length === 1, dup.map((d) => d.body.replay));
+    await call(url, "/worker/complete", {
+      opId: newOpId("lost-conc-complete"),
+      leaseId: dup[0].body.lease.leaseId,
+      nodeKey: dup[0].body.lease.nodeKey,
+      outcome: { ok: true, result: "concurrent" },
+    });
+
+    // Lease response dropped, worker retries: same token/attempt/expiresAt.
+    const leaseOp = newOpId("lost-lease");
+    const r = await submit(url, ["slow-node"], newOpId("lost-lease-submit"));
+    const nodeKey = r.body.receipt.items[0].key;
+    const leaseBody = { opId: leaseOp, workerId: "w-lost", ttlMs: 3000 };
+    proxy.dropNext("/worker/lease", 1);
+    const first = await callRetry(proxy.url, "/worker/lease", leaseBody);
+    const retry = await call(proxy.url, "/worker/lease", leaseBody);
+    check("retried lease returns the original allocation", retry.status === 200 && retry.body.replay === true, retry.body);
+    check("allocation token/attempt/deadline/seq restored identically",
+      eq(retry.body.lease, first.body.lease) && retry.body.seq === first.body.seq,
+      { first: first.body, retry: retry.body });
+
+    // The restored token is still the valid one and may commit.
+    const status = await call(url, "/worker/lease-status", { nodeKey, leaseId: retry.body.lease.leaseId });
+    check("restored allocation is still live", status.body.valid === true, status.body);
+    const completeOp = newOpId("lost-complete");
+    proxy.dropNext("/worker/complete");
+    const completeBody = {
+      opId: completeOp,
+      leaseId: retry.body.lease.leaseId,
+      nodeKey,
+      outcome: { ok: true, result: { viaLostResponse: true } },
+    };
+    const done = await callRetry(proxy.url, "/worker/complete", completeBody);
+    check("dropped completion was applied", done.status === 200, done.body);
+    // Retry the same complete opId: original receipt, no second application.
+    const replay = await call(url, "/worker/complete", {
+      opId: completeOp,
+      leaseId: retry.body.lease.leaseId,
+      nodeKey,
+      outcome: { ok: true, result: { viaLostResponse: true } },
+    });
+    check("retried completion replays the original receipt", replay.body.replay === true && replay.body.seq === done.body.seq, replay.body);
+    const view = await waitForRequest(url, r.body.receipt.items[0].requestId);
+    check("work completed exactly once with the restored token", view.state === "succeeded" && eq(view.result, { viaLostResponse: true }), view);
+    // A second opId cannot reuse the allocation either: the node is done and
+    // no fresh token exists for it.
+    const again = await call(url, "/worker/lease", { opId: newOpId("after-done"), workerId: "w-lost", ttlMs: 3000 });
+    check("empty poll after completion returns 204 and writes nothing",
+      again.status === 204 && again.body && Object.keys(again.body).length === 0, again.body);
+    const probe = await call(url, "/worker/lease-status", { nodeKey, leaseId: retry.body.lease.leaseId });
+    check("completed allocation is reported obsolete", probe.body.valid === false, probe.body);
+    // Confirm no durable receipt was written by the empty poll.
+    const opsBefore = (await get(url, "/health")).body.ops;
+    await call(url, "/worker/lease", { opId: newOpId("empty-a"), workerId: "w-lost", ttlMs: 3000 });
+    check("204 poll did not grow the op count", (await get(url, "/health")).body.ops === opsBefore, opsBefore);
+  } finally {
+    await proxy.close();
+    await waitForEmpty(url);
+  }
+}
+
+/**
+ * Durability of allocations and resume inputs across a hard restart, plus
+ * takeover and active-graph cleanup. Uses a dedicated database.
+ */
+async function scenario11_AllocationDurability(dir: string): Promise<void> {
+  header("durable allocations: restart, takeover and graph cleanup preserve resume input");
+  const { handle: srv, url } = await startServer(dir, { MAX_ACTIVE_REQUESTS: "8", LEASE_TTL_MS: "4000" });
+  const dbPath = path.join(dir, "queue.sqlite");
+  try {
+    const parentOp = newOpId("dur-submit");
+    const r = await call(url, "/requests", { opId: parentOp, keys: ["parent-one"] });
+    const reqId = r.body.receipt.items[0].requestId;
+    // Parent hands out the child group; compute the child so the parent has
+    // a non-empty resume input when it is re-leased.
+    const l1 = await call(url, "/worker/lease", { opId: newOpId("dur-parent"), workerId: "w-dur", ttlMs: 1000 });
+    check("parent leased for declaration", l1.body.lease?.nodeKey === "parent-one", l1.body);
+    await call(url, "/worker/declare", {
+      opId: newOpId("dur-declare"),
+      leaseId: l1.body.lease.leaseId,
+      nodeKey: "parent-one",
+      childKeys: ["shared-child"],
+    });
+    const lc = await call(url, "/worker/lease", { opId: newOpId("dur-child"), workerId: "w-dur", ttlMs: 2000 });
+    check("child leased", lc.body.lease?.nodeKey === "shared-child", lc.body);
+    await call(url, "/worker/complete", {
+      opId: newOpId("dur-child-done"),
+      leaseId: lc.body.lease.leaseId,
+      nodeKey: "shared-child",
+      outcome: { ok: true, result: 7 },
+    });
+
+    // Parent now runnable with childResults {shared-child:7}; take it once.
+    const lpOp = newOpId("dur-parent-1");
+    const lp = await call(url, "/worker/lease", { opId: lpOp, workerId: "w-dur", ttlMs: 1000 });
+    check("resumed parent leased with full child result", lp.body.lease?.nodeKey === "parent-one"
+      && eq(lp.body.lease.childResults, { "shared-child": 7 }), lp.body.lease);
+    const savedLease = lp.body.lease;
+
+    // Let it expire and be taken over by another worker.
+    await sleep(1300);
+    const takeoverOp = newOpId("dur-parent-2");
+    const takeover = await call(url, "/worker/lease", { opId: takeoverOp, workerId: "w-taker", ttlMs: 4000 });
+    check("expired allocation taken over by another worker", takeover.body.lease?.nodeKey === "parent-one", takeover.body);
+    check("takeover carries the same resume input", eq(takeover.body.lease.childResults, savedLease.childResults), takeover.body.lease);
+    check("takeover has a fresh token", takeover.body.lease.leaseId !== savedLease.leaseId);
+
+    // Hard-kill the service, restart on the same file: both allocations can
+    // be replayed verbatim, including the obstinate first token's inputs.
+    await srv.stop("SIGKILL");
+    const restarted = await startServer(dir, { MAX_ACTIVE_REQUESTS: "8", LEASE_TTL_MS: "4000" });
+    try {
+      const firstAgain = await call(restarted.url, "/worker/lease", {
+        opId: lpOp, workerId: "w-dur", ttlMs: 1000,
+      });
+      check("allocation replayed verbatim after restart (same token, attempt, deadline, inputs)",
+        firstAgain.body.replay === true && eq(firstAgain.body.lease, savedLease), firstAgain.body);
+      const takeoverAgain = await call(restarted.url, "/worker/lease", {
+        opId: takeoverOp, workerId: "w-taker", ttlMs: 4000,
+      });
+      check("later allocation also replayed after restart", eq(takeoverAgain.body.lease, takeover.body.lease), takeoverAgain.body);
+
+      // The superseded token cannot commit; the takeover token can.
+      const stale = await call(restarted.url, "/worker/complete", {
+        opId: newOpId("dur-stale"),
+        leaseId: savedLease.leaseId,
+        nodeKey: "parent-one",
+        outcome: { ok: true, result: "stale" },
+      });
+      check("old token refused after takeover", stale.status === 409 && stale.body.error.code === "LEASE_OBSOLETE", stale.body);
+      const valid = await call(restarted.url, "/worker/complete", {
+        opId: newOpId("dur-valid"),
+        leaseId: takeover.body.lease.leaseId,
+        nodeKey: "parent-one",
+        outcome: { ok: true, result: 7 },
+      });
+      check("current token completes", valid.status === 200, valid.body);
+      const finalView = await waitForRequest(restarted.url, reqId, 10000).catch(() => null);
+      check("request resolved through durable resume", finalView?.state === "succeeded" && finalView.result === 7, finalView);
+
+      // Active graph is cleaned up; replaying the allocation still works from
+      // the receipt alone.
+      await waitForEmpty(restarted.url);
+      const afterGc = await call(restarted.url, "/worker/lease", {
+        opId: lpOp, workerId: "w-dur", ttlMs: 1000,
+      });
+      check("allocation still restorable after active graph cleanup", eq(afterGc.body.lease, savedLease), afterGc.body);
+    } finally {
+      await restarted.handle.stop();
+    }
+  } finally {
+    await srv.stop().catch(() => {});
+  }
+}
+
+/**
+ * One snapshot per unchanged child-result group: re-leasing the same parent
+ * again and again (takeover after takeover) must not grow storage per
+ * delivery. Verified on the real database file.
+ */
+async function scenario12_ResumeInputDedup(): Promise<void> {
+  header("resume-input dedup: repeated handoffs of one group store one snapshot");
+  const dir = await mkdtemp(path.join(tmpdir(), "queue-dedup-"));
+  const { handle, url } = await startServer(dir, { MAX_ACTIVE_REQUESTS: "8", LEASE_TTL_MS: "4000" });
+  try {
+    const r = await call(url, "/requests", { opId: newOpId("dedup-submit"), keys: ["parent-one"] });
+    const reqId = r.body.receipt.items[0].requestId;
+    // Parent declares its child group, then the child completes.
+    const lp0 = await call(url, "/worker/lease", { opId: newOpId("dedup-p0"), workerId: "w-dedup", ttlMs: 4000 });
+    check("parent declared its child group", lp0.body.lease?.nodeKey === "parent-one", lp0.body);
+    await call(url, "/worker/declare", {
+      opId: newOpId("dedup-d0"), leaseId: lp0.body.lease.leaseId, nodeKey: "parent-one", childKeys: ["shared-child"],
+    });
+    const lc = await call(url, "/worker/lease", { opId: newOpId("dedup-c0"), workerId: "w-dedup", ttlMs: 4000 });
+    check("child leased", lc.body.lease?.nodeKey === "shared-child", lc.body);
+    await call(url, "/worker/complete", {
+      opId: newOpId("dedup-cc0"), leaseId: lc.body.lease.leaseId, nodeKey: "shared-child", outcome: { ok: true, result: 7 },
+    });
+
+    // Hand the resumed parent out several times with unchanged inputs. Each
+    // allocation is a distinct opId; the resume input never changes.
+    let handedOff = 0;
+    for (let i = 0; i < 5; i++) {
+      const lp = await call(url, "/worker/lease", { opId: newOpId(`dedup-hand-${i}`), workerId: "w-dedup", ttlMs: 4000 });
+      if (!lp.body.lease || lp.body.lease.nodeKey !== "parent-one") break;
+      check(`handoff ${i + 1} carries the full child result`, eq(lp.body.lease.childResults, { "shared-child": 7 }), lp.body.lease);
+      await call(url, "/worker/abandon", {
+        opId: newOpId(`dedup-ab-${i}`), leaseId: lp.body.lease.leaseId, nodeKey: "parent-one", reason: "handoff",
+      });
+      handedOff++;
+    }
+    check("parent handed off repeatedly with the same resume input", handedOff === 5, handedOff);
+
+    // Complete it: the request resolves as normal.
+    const last = await call(url, "/worker/lease", { opId: newOpId("dedup-final"), workerId: "w-dedup", ttlMs: 4000 });
+    await call(url, "/worker/complete", {
+      opId: newOpId("dedup-final-c"), leaseId: last.body.lease.leaseId, nodeKey: "parent-one", outcome: { ok: true, result: 7 },
+    });
+    const view = await waitForRequest(url, reqId, 10000);
+    check("request succeeded after repeated handoffs", view.state === "succeeded" && view.result === 7, view);
+    await waitForEmpty(url);
+
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(path.join(dir, "queue.sqlite"), { readOnly: true });
+    const rows = db.prepare("SELECT data_hash, payload FROM child_snapshots").all() as { data_hash: string; payload: string }[];
+    db.close();
+    check("exactly one stored copy for the unchanged child-result group", rows.length === 1, rows);
+    check("stored copy is the full resume input", rows[0]?.payload === JSON.stringify({ "shared-child": 7 }), rows);
+  } finally {
+    await handle.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 // --------------------------------------------------------------------- main
 
 async function main(): Promise<void> {
@@ -656,15 +961,19 @@ async function main(): Promise<void> {
     await scenario4_Cancel(server.url, mainDir);
     await scenario5_LeaseTakeoverAndStaleToken(server.url);
     await scenario6_IdempotencyAndConcurrency(server.url);
+    await scenario10_LostLeaseResponse(server.url);
 
     await server.handle.stop();
     server = null;
     const restartDir = await mkdtemp(path.join(tmpdir(), "compute-queue-restart-"));
     await scenario7_RestartDurability(restartDir);
+    const allocationDir = await mkdtemp(path.join(tmpdir(), "compute-queue-alloc-"));
+    await scenario11_AllocationDurability(allocationDir);
 
     const main2Dir = path.join(root, "main2");
     await mkdir(main2Dir, { recursive: true });
     server = await startServer(main2Dir, { MAX_ACTIVE_REQUESTS: "8" });
+    await scenario12_ResumeInputDedup();
     await scenario9_WorkerCrashAndFlaky(server.url, crashDir);
     await scenario8_CapacityAndHistory();
   } catch (err) {

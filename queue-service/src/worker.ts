@@ -42,6 +42,11 @@ const fixturePath = process.env.FIXTURE_PATH || "";
 const crashMarkerDir = process.env.CRASH_MARKER_DIR || "";
 
 let fixture: Record<string, Behavior> = {};
+let leaseCounter = 0;
+// Distinguishes this process's acquisition opIds from an earlier process that
+// reused the same WORKER_ID, so a restarted worker never replays a stale
+// allocation from its predecessor.
+const leaseSession = `${process.pid}_${Date.now().toString(36)}`;
 
 function markerPath(nodeKey: string): string {
   return path.join(crashMarkerDir || ".", `${nodeKey.replace(/[^A-Za-z0-9_.-]/g, "_")}.crashed`);
@@ -108,9 +113,42 @@ function opIdFor(lease: Lease, action: string): string {
   return `op_${workerId}_${lease.nodeKey}_${lease.leaseId}_${action}`;
 }
 
+/**
+ * Stable idempotency key for one lease *allocation*. It is created once per
+ * acquisition intent and reused across every transport retry, so a lost HTTP
+ * response never turns into a second lease of the same node (and, if the
+ * response is lost after the server committed, the retry restores the exact
+ * original allocation: token, deadline, attempt and resume inputs).
+ */
+function nextLeaseOpId(): string {
+  return `op_${workerId}_lease_${leaseSession}_${leaseCounter++}`;
+}
+
+async function leaseStatus(lease: Lease): Promise<{ valid: boolean; reason?: string }> {
+  return (await api("/worker/lease-status", {
+    nodeKey: lease.nodeKey,
+    leaseId: lease.leaseId,
+  })).body;
+}
+
 async function handleLease(lease: Lease): Promise<void> {
   const b = behaviorFor(lease.nodeKey);
   log("leased", { node: lease.nodeKey, attempt: lease.attempt, behavior: b.type });
+
+  // A replayed allocation or a lease stolen while the worker was busy may
+  // already be obsolete. Skip the computation entirely and go back to
+  // polling; the stale token is never used to submit progress.
+  try {
+    const status = await leaseStatus(lease);
+    if (!status?.valid) {
+      log("lease-obsolete", { node: lease.nodeKey, leaseId: lease.leaseId, reason: status?.reason });
+      return;
+    }
+  } catch {
+    // The probe itself failed over the network; do not risk a stale commit.
+    log("lease-status-error", { node: lease.nodeKey, leaseId: lease.leaseId });
+    return;
+  }
 
   if (b.type === "fanout" && Object.keys(lease.childResults).length === 0) {
     // First visit: declare the whole sub-group atomically and pause.
@@ -190,6 +228,7 @@ async function main(): Promise<void> {
   await loadFixture();
   let inFlight = 0;
   let stopping = false;
+  let pendingLeaseOpId: string | null = null;
 
   const shutdown = (signal: string) => {
     stopping = true;
@@ -207,18 +246,31 @@ async function main(): Promise<void> {
       await new Promise((r) => setTimeout(r, pollMs));
       continue;
     }
+    // A lease opId is minted once per acquisition intent and kept until the
+    // server gives a definite answer (an allocation or an empty poll). If all
+    // transport retries are exhausted, the next loop reuses the *same* opId,
+    // so a response lost after the server committed still restores that one
+    // allocation instead of silently taking a second lease.
+    if (pendingLeaseOpId === null) pendingLeaseOpId = nextLeaseOpId();
     let res;
     try {
-      res = await api("/worker/lease", { workerId, ttlMs: Number(process.env.LEASE_TTL_MS || 10_000) });
+      res = await api("/worker/lease", {
+        opId: pendingLeaseOpId,
+        workerId,
+        ttlMs: Number(process.env.LEASE_TTL_MS || 10_000),
+      });
     } catch (err) {
       log("lease-error", { message: err instanceof Error ? err.message : String(err) });
       await new Promise((r) => setTimeout(r, pollMs * 5));
       continue;
     }
     if (res.status === 204 || !res.body?.lease) {
+      pendingLeaseOpId = null;
       await sleep(pollMs);
       continue;
     }
+    // The server answered: this acquisition intent is settled.
+    pendingLeaseOpId = null;
     inFlight++;
     void handleLease(res.body.lease as Lease)
       .catch((err) => log("handler-error", { message: err instanceof Error ? err.message : String(err) }))

@@ -43,9 +43,21 @@ export interface ReceiptEnvelope<T> {
   /** Monotonic server sequence; explains the real commit order. */
   seq: number;
   opId: string;
-  kind: "submit" | "cancel" | "complete" | "declare" | "abandon";
+  kind: "submit" | "cancel" | "complete" | "declare" | "abandon" | "lease";
   replay: boolean;
   receipt: T;
+}
+
+/**
+ * A lease allocation response. `opId` is echoed only when the caller supplied
+ * one; supplying it makes allocation idempotent, so a retry after a lost HTTP
+ * response returns this same allocation instead of taking a second lease.
+ */
+export interface LeaseAllocation {
+  seq: number;
+  opId: string | null;
+  replay: boolean;
+  lease: LeaseView;
 }
 
 export interface ApiError {
