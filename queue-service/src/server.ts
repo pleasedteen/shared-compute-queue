@@ -137,15 +137,20 @@ export function createApp(store: Store, leaseTtlMs: number): Server {
 
       // ---- worker-facing endpoints ---------------------------------------
       if (req.method === "POST" && path === "/worker/lease") {
+        const opId = String(body.opId ?? "");
         const workerId = String(body.workerId ?? "");
         const ttl = Number(body.ttlMs ?? leaseTtlMs);
+        if (!opId) throw new StoreError(ErrorCodes.BAD_REQUEST, "opId is required");
         if (!workerId) throw new StoreError(ErrorCodes.BAD_REQUEST, "workerId is required");
         if (!Number.isFinite(ttl) || ttl < 100) {
           throw new StoreError(ErrorCodes.BAD_REQUEST, "ttlMs must be a number >= 100");
         }
-        const out = await store.lease(workerId, ttl, now);
-        if (!out) return sendJson(res, 204, {});
-        return sendJson(res, 200, out);
+        const env = await store.lease(opId, workerId, ttl, now);
+        // An empty lease is a durable receipt too: a retry of the same opId
+        // keeps getting 204 even once other work becomes runnable. A granted
+        // lease is replayed verbatim with replay:true and the original seq.
+        if (env.receipt.lease === null) return sendJson(res, 204, {});
+        return sendJson(res, 200, env);
       }
 
       if (req.method === "POST" && path === "/worker/complete") {

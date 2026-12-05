@@ -20,6 +20,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { ErrorCodes } from "./types.ts";
 import type {
+  LeaseReceipt,
   LeaseView,
   NodeState,
   ReceiptEnvelope,
@@ -154,14 +155,24 @@ export class Store {
         PRIMARY KEY (request_id, node_key)
       );
       CREATE INDEX IF NOT EXISTS idx_roots_node ON request_roots(node_key);
+      CREATE TABLE IF NOT EXISTS lease_receipts (
+        op_id TEXT PRIMARY KEY,
+        lease TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
     `);
     const meta = this.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as
       | { value: string }
       | undefined;
     if (!meta) {
-      this.db.prepare("INSERT INTO meta(key, value) VALUES('schema_version', '1')").run();
+      this.db.prepare("INSERT INTO meta(key, value) VALUES('schema_version', '2')").run();
       this.db.prepare("INSERT INTO meta(key, value) VALUES('seq', '0')").run();
       this.db.prepare("INSERT INTO meta(key, value) VALUES('lease_seq', '0')").run();
+    } else if (meta.value === "1") {
+      // v2: lease calls are idempotent operations; their full receipt
+      // (including child-results snapshots) is retained independently of the
+      // active graph so replays survive graph cleanup and restarts.
+      this.db.prepare("UPDATE meta SET value='2' WHERE key='schema_version'").run();
     }
   }
 
@@ -364,15 +375,28 @@ export class Store {
 
   /**
    * Lease the next runnable computation. Expired leases are reclaimed first.
-   * Returns null when the active graph currently has nothing runnable.
+   * Returns a receipt whose `lease` is null when the active graph currently
+   * has nothing runnable.
+   *
+   * The call is a fully idempotent operation keyed by `opId`: the exact lease
+   * view (or the empty result) is stored when the call first commits and is
+   * replayed verbatim on every retry. A replay never renews the lease, never
+   * bumps `attempt`, and never hands out different work - not across a dropped
+   * response, a process restart, or active-graph cleanup that deletes the
+   * leased node and its edges. A lease op that found nothing runnable keeps
+   * returning empty even after new work becomes runnable.
    */
   async lease(
+    opId: string,
     workerId: string,
     ttlMs: number,
     now: number,
-  ): Promise<{ seq: number; lease: LeaseView } | null> {
+  ): Promise<ReceiptEnvelope<LeaseReceipt>> {
     return this.locked(() =>
       this.tx(() => {
+        const existing = this.getOpRow(opId);
+        if (existing) return this.leaseEnvelopeFromRow(existing);
+
         // Opportunistic expiry: bounded by leased rows only, independent of
         // historical request/op volume.
         this.prep(
@@ -383,42 +407,51 @@ export class Store {
         const pick = this.prep(
           "SELECT node_key FROM nodes WHERE state='runnable' ORDER BY created_at, node_key LIMIT 1",
         ).get() as { node_key: string } | undefined;
-        if (!pick) return null;
 
         const seq = this.nextSeq();
-        const leaseId = this.nextLeaseId();
-        const expiresAt = now + ttlMs;
-        this.prep(
-          "UPDATE nodes SET state='leased', lease_id=?, worker_id=?, lease_expires_at=?, attempt=attempt+1, updated_at=? " +
-            "WHERE node_key=? AND state='runnable'",
-        ).run(leaseId, workerId, expiresAt, now, pick.node_key);
-        this.prep(
-          "UPDATE requests SET state='running' WHERE state='queued' AND request_id IN " +
-            "(SELECT request_id FROM request_roots WHERE node_key=?)",
-        ).run(pick.node_key);
+        let lease: LeaseView | null = null;
+        if (pick) {
+          const leaseId = this.nextLeaseId();
+          const expiresAt = now + ttlMs;
+          this.prep(
+            "UPDATE nodes SET state='leased', lease_id=?, worker_id=?, lease_expires_at=?, attempt=attempt+1, updated_at=? " +
+              "WHERE node_key=? AND state='runnable'",
+          ).run(leaseId, workerId, expiresAt, now, pick.node_key);
+          this.prep(
+            "UPDATE requests SET state='running' WHERE state='queued' AND request_id IN " +
+              "(SELECT request_id FROM request_roots WHERE node_key=?)",
+          ).run(pick.node_key);
 
-        const node = this.getNode(pick.node_key)!;
-        const childRows = this.prep(
-          `SELECT c.node_key AS k, c.result AS r FROM edges e
-             JOIN nodes c ON c.node_key = e.child_key
-            WHERE e.parent_key = ? AND c.state = 'succeeded'`,
-        ).all(pick.node_key) as { k: string; r: string | null }[];
-        const childResults: Record<string, Result> = {};
-        for (const row of childRows) childResults[row.k] = parseJson(row.r);
-
-        return {
-          seq,
-          lease: {
+          const node = this.getNode(pick.node_key)!;
+          lease = {
             leaseId,
             nodeKey: node.node_key,
             payload: parseJson(node.payload),
             attempt: node.attempt,
-            childResults,
+            childResults: this.loadChildResults(pick.node_key),
             expiresAt,
-          },
-        };
+          };
+        }
+        return this.writeLeaseOp(opId, seq, now, { lease });
       }),
     );
+  }
+
+  /**
+   * Snapshot the succeeded child results of a (resumed) parent. The result is
+   * copied into the durable lease receipt, so it stays replayable after the
+   * child nodes/edges are deactivated. Every lease writes exactly one such
+   * snapshot regardless of how many times the parent is taken over.
+   */
+  private loadChildResults(parentKey: string): Record<string, Result> {
+    const childRows = this.prep(
+      `SELECT c.node_key AS k, c.result AS r FROM edges e
+         JOIN nodes c ON c.node_key = e.child_key
+        WHERE e.parent_key = ? AND c.state = 'succeeded'`,
+    ).all(parentKey) as { k: string; r: string | null }[];
+    const childResults: Record<string, Result> = {};
+    for (const row of childRows) childResults[row.k] = parseJson(row.r);
+    return childResults;
   }
 
   /** Complete a leased computation, either successfully or with a failure. */
@@ -842,6 +875,47 @@ export class Store {
       kind: row.kind as ReceiptEnvelope<any>["kind"],
       replay: true,
       receipt: parseJson(row.receipt),
+    };
+  }
+
+  /**
+   * Persist a lease operation twice: the generic ops row (so /ops and the
+   * idempotency machinery keep one uniform contract) and a lease_receipts row
+   * holding the verbatim lease view. The extra row outlives the active graph,
+   * so a replay can reconstruct the original lease - complete with its child
+   * results - after the node and edges were deactivated or the process
+   * restarted. One lease op produces exactly one receipt row.
+   */
+  private writeLeaseOp(
+    opId: string,
+    seq: number,
+    now: number,
+    receipt: LeaseReceipt,
+  ): ReceiptEnvelope<LeaseReceipt> {
+    this.prep("INSERT INTO lease_receipts(op_id, lease, created_at) VALUES(?, ?, ?)").run(
+      opId,
+      JSON.stringify(receipt.lease),
+      now,
+    );
+    return this.writeOp(opId, "lease", seq, now, receipt);
+  }
+
+  private leaseEnvelopeFromRow(row: { op_id: string; kind: string; seq: number }): ReceiptEnvelope<LeaseReceipt> {
+    const saved = this.prep("SELECT lease FROM lease_receipts WHERE op_id=?").get(row.op_id) as
+      | { lease: string }
+      | undefined;
+    if (!saved) {
+      // Defensive: an ops row exists without its lease receipt (older build).
+      // Treat the call as unknown so the client retries with a fresh opId
+      // rather than receiving an unreconstructable receipt.
+      throw new StoreError(ErrorCodes.UNKNOWN_OP, `lease receipt for op ${row.op_id} is not available`);
+    }
+    return {
+      seq: row.seq,
+      opId: row.op_id,
+      kind: "lease",
+      replay: true,
+      receipt: { lease: parseJson<LeaseView>(saved.lease) },
     };
   }
 

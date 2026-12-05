@@ -108,6 +108,11 @@ function opIdFor(lease: Lease, action: string): string {
   return `op_${workerId}_${lease.nodeKey}_${lease.leaseId}_${action}`;
 }
 
+let leaseOpCounter = 0;
+function newLeaseOpId(): string {
+  return `op_${workerId}_lease_${Date.now()}_${leaseOpCounter++}`;
+}
+
 async function handleLease(lease: Lease): Promise<void> {
   const b = behaviorFor(lease.nodeKey);
   log("leased", { node: lease.nodeKey, attempt: lease.attempt, behavior: b.type });
@@ -202,6 +207,13 @@ async function main(): Promise<void> {
 
   log("started", { baseUrl, concurrency, pollMs, fixture: fixturePath || "<default>" });
 
+  // The lease call is itself an idempotent operation. One opId is minted per
+  // lease attempt and reused on every transport-level retry until a definitive
+  // response arrives, so a lost response can never make the server hand out a
+  // second lease. After a definitive answer the opId is retired: the next poll
+  // (and any poll whose replayed receipt is already stale) uses a fresh one.
+  let leaseOpId = newLeaseOpId();
+
   while (!stopping) {
     if (inFlight >= concurrency) {
       await new Promise((r) => setTimeout(r, pollMs));
@@ -209,18 +221,44 @@ async function main(): Promise<void> {
     }
     let res;
     try {
-      res = await api("/worker/lease", { workerId, ttlMs: Number(process.env.LEASE_TTL_MS || 10_000) });
+      res = await api("/worker/lease", {
+        opId: leaseOpId,
+        workerId,
+        ttlMs: Number(process.env.LEASE_TTL_MS || 10_000),
+      });
     } catch (err) {
+      // The response may have been lost after the server committed. Keep the
+      // same opId so the next poll replays the original lease instead of
+      // acquiring new work.
       log("lease-error", { message: err instanceof Error ? err.message : String(err) });
       await new Promise((r) => setTimeout(r, pollMs * 5));
       continue;
     }
-    if (res.status === 204 || !res.body?.lease) {
+
+    if (res.status === 204 || !res.body?.receipt?.lease) {
+      // Definitive empty answer for this opId. Its receipt is durable: reusing
+      // the opId would replay "no work" even after work appears, so retire it.
+      leaseOpId = newLeaseOpId();
       await sleep(pollMs);
       continue;
     }
+
+    const lease = res.body.receipt.lease as Lease;
+    const isReplay = res.body.replay === true;
+    if (isReplay && lease.expiresAt <= Date.now()) {
+      // A replayed receipt for a lease that has since expired: the token can
+      // no longer commit anything. Retire the old opId and poll with a new one
+      // so the current runnable work can be acquired under a fresh lease.
+      log("stale-replay", { node: lease.nodeKey, leaseId: lease.leaseId });
+      leaseOpId = newLeaseOpId();
+      continue;
+    }
+
+    // Definitive grant (original or a still-valid replay after a lost
+    // response). This opId's job is done; the next poll starts a new one.
+    leaseOpId = newLeaseOpId();
     inFlight++;
-    void handleLease(res.body.lease as Lease)
+    void handleLease(lease)
       .catch((err) => log("handler-error", { message: err instanceof Error ? err.message : String(err) }))
       .finally(() => {
         inFlight--;

@@ -369,11 +369,10 @@ async function scenario4_Cancel(url: string, dir: string): Promise<void> {
 async function scenario5_LeaseTakeoverAndStaleToken(url: string): Promise<void> {
   header("lease takeover: timeout reassigns; stale lease cannot commit");
   // No worker running here: submit a request, then drive leases by hand.
-  const r = await submit(url, ["slow-node"], newOpId("takeover-setup"));
-  const reqId = r.body.receipt.items[0].requestId;
-  const lease1 = await call(url, "/worker/lease", { workerId: "stale-worker", ttlMs: 400 });
-  check("first lease acquired", lease1.status === 200 && lease1.body.lease?.nodeKey === "slow-node", lease1.body);
-  const { leaseId, nodeKey } = lease1.body.lease;
+  await submit(url, ["slow-node"], newOpId("takeover-setup"));
+  const lease1 = await call(url, "/worker/lease", { opId: newOpId("takeover-lease-1"), workerId: "stale-worker", ttlMs: 400 });
+  check("first lease acquired", lease1.status === 200 && lease1.body.receipt?.lease?.nodeKey === "slow-node", lease1.body);
+  const { leaseId, nodeKey } = lease1.body.receipt.lease;
 
   // Trying to complete with a wrong lease id is rejected immediately.
   const bad = await call(url, "/worker/complete", {
@@ -386,9 +385,9 @@ async function scenario5_LeaseTakeoverAndStaleToken(url: string): Promise<void> 
 
   // Let the lease expire; then another worker takes over.
   await sleep(700);
-  const lease2 = await call(url, "/worker/lease", { workerId: "takeover-worker", ttlMs: 4000 });
-  check("expired lease is stolen by another worker", lease2.body.lease?.nodeKey === nodeKey, lease2.body);
-  check("new lease has a new token", lease2.body.lease.leaseId !== leaseId);
+  const lease2 = await call(url, "/worker/lease", { opId: newOpId("takeover-lease-2"), workerId: "takeover-worker", ttlMs: 4000 });
+  check("expired lease is stolen by another worker", lease2.body.receipt.lease?.nodeKey === nodeKey, lease2.body);
+  check("new lease has a new token", lease2.body.receipt.lease.leaseId !== leaseId);
 
   // The old token must now be refused.
   const stale = await call(url, "/worker/complete", {
@@ -402,7 +401,7 @@ async function scenario5_LeaseTakeoverAndStaleToken(url: string): Promise<void> 
   // New valid lease completes the work.
   const ok = await call(url, "/worker/complete", {
     opId: newOpId("valid-complete"),
-    leaseId: lease2.body.lease.leaseId,
+    leaseId: lease2.body.receipt.lease.leaseId,
     nodeKey,
     outcome: { ok: true, result: { takenOver: true } },
   });
@@ -582,7 +581,7 @@ async function scenario8_CapacityAndHistory(): Promise<void> {
 
     // Timing: a lease round-trip against 20k+ history stays fast.
     const t0 = Date.now();
-    await call(hist.url, "/worker/lease", { workerId: "perf", ttlMs: 1000 });
+    await call(hist.url, "/worker/lease", { opId: newOpId("perf-lease"), workerId: "perf", ttlMs: 1000 });
     const elapsed = Date.now() - t0;
     check(`lease round-trip fast despite 20k history (${elapsed}ms)`, elapsed < 400);
     await waitForEmpty(hist.url);
@@ -633,6 +632,205 @@ async function scenario9_WorkerCrashAndFlaky(url: string, dir: string): Promise<
   }
 }
 
+async function scenario10_LeaseReceiptReplay(dir: string): Promise<void> {
+  header("lease receipts: lost-response replay, expiry takeover and graph-cleanup durability");
+  const { handle: srv, url, dbPath } = await startServer(dir, { MAX_ACTIVE_REQUESTS: "8" });
+  try {
+    // ---- Part A: lost response on a granted lease replays the same token ---
+    const r = await submit(url, ["lease-replay-key"], newOpId("lease-setup"));
+    const reqId = r.body.receipt.items[0].requestId;
+    const leaseOp = newOpId("lease-grant");
+    const first = await call(url, "/worker/lease", { opId: leaseOp, workerId: "w-lr1", ttlMs: 10_000 });
+    check("lease granted on first call", first.status === 200 && first.body.kind === "lease" && first.body.replay === false, first.body);
+    const original = first.body.receipt.lease;
+
+    // Simulate a lost response: the same opId is retried verbatim.
+    const retry = await call(url, "/worker/lease", { opId: leaseOp, workerId: "w-lr1", ttlMs: 10_000 });
+    check("retry with same opId replays the original receipt", retry.status === 200 && retry.body.replay === true, retry.body);
+    check("replayed lease is the same token, node, attempt, expiry and results",
+      eq(retry.body.receipt.lease, original) && retry.body.seq === first.body.seq,
+      { first: first.body, retry: retry.body });
+    check("replay does not hand out other runnable work", retry.body.receipt.lease.nodeKey === "lease-replay-key");
+
+    // A distinct opId must not acquire a second lease while the node is held.
+    const blocked = await call(url, "/worker/lease", { opId: newOpId("lease-while-held"), workerId: "w-lr2", ttlMs: 10_000 });
+    check("no double lease while the node is held (new opId gets 204)", blocked.status === 204, blocked.body);
+
+    const activeAfterReplay = (await get(url, "/debug/active")).body.nodes;
+    const held = activeAfterReplay.find((n: any) => n.nodeKey === "lease-replay-key");
+    check("attempt not inflated by replay", held && held.attempt === 1 && held.leaseId === original.leaseId, held);
+
+    // The stored op receipt is fetchable and matches.
+    const opView = await get(url, `/ops?opId=${encodeURIComponent(leaseOp)}`);
+    check("lease op is retrievable via /ops with replay envelope", opView.body.kind === "lease" && opView.body.replay === true
+      && eq(opView.body.receipt.lease, original), opView.body);
+
+    // The replayed (or original) token still commits exactly once.
+    const doneOp = newOpId("lease-complete");
+    const done = await call(url, "/worker/complete", {
+      opId: doneOp, leaseId: original.leaseId, nodeKey: original.nodeKey,
+      outcome: { ok: true, result: { leasedOnce: true } },
+    });
+    check("replayed lease token commits successfully", done.status === 200 && done.body.replay === false, done.body);
+    const doneRetry = await call(url, "/worker/complete", {
+      opId: doneOp, leaseId: original.leaseId, nodeKey: original.nodeKey,
+      outcome: { ok: true, result: { leasedOnce: true } },
+    });
+    check("complete op itself still replays once", doneRetry.body.replay === true && doneRetry.body.seq === done.body.seq);
+    const reqView = await waitForRequest(url, reqId);
+    check("request finished with the single-lease result", reqView.state === "succeeded" && eq(reqView.result, { leasedOnce: true }), reqView);
+    await waitForEmpty(url);
+
+    // ---- Part B: an empty lease keeps replaying empty despite new work ------
+    const emptyOp = newOpId("lease-empty");
+    const empty1 = await call(url, "/worker/lease", { opId: emptyOp, workerId: "w-empty", ttlMs: 10_000 });
+    check("lease op returns 204 when nothing is runnable", empty1.status === 204, empty1.body);
+
+    // New work arrives, but the old opId must still answer empty.
+    await submit(url, ["late-work"], newOpId("late-submit"));
+    const empty2 = await call(url, "/worker/lease", { opId: emptyOp, workerId: "w-empty", ttlMs: 10_000 });
+    check("replay of an empty lease stays empty even with new work", empty2.status === 204, empty2.body);
+    const fresh = await call(url, "/worker/lease", { opId: newOpId("lease-fresh-after-empty"), workerId: "w-empty", ttlMs: 10_000 });
+    check("a fresh opId acquires the newly available work", fresh.status === 200 && fresh.body.receipt.lease.nodeKey === "late-work", fresh.body);
+    await call(url, "/worker/complete", {
+      opId: newOpId("late-complete"), leaseId: fresh.body.receipt.lease.leaseId,
+      nodeKey: "late-work", outcome: { ok: true, result: "done" },
+    });
+    await waitForEmpty(url);
+
+    // ---- Part C: expiry takeover - old token dead, replay stale, no copy growth
+    const setup2 = await submit(url, ["takeover-key"], newOpId("takeover-submit"));
+    const takeoverReqId = setup2.body.receipt.items[0].requestId;
+    const op1 = newOpId("take-lease-1");
+    const l1 = await call(url, "/worker/lease", { opId: op1, workerId: "w-take1", ttlMs: 400 });
+    const token1 = l1.body.receipt.lease.leaseId;
+    check("first takeover lease acquired", l1.body.receipt.lease.nodeKey === "takeover-key" && l1.body.receipt.lease.attempt === 1, l1.body);
+
+    await sleep(700);
+    // Retrying the original opId after expiry replays the stale lease verbatim
+    // (no renewal, same expired token).
+    const l1Replay = await call(url, "/worker/lease", { opId: op1, workerId: "w-take1", ttlMs: 4000 });
+    check("expired lease op replays its original stale receipt instead of renewing",
+      l1Replay.body.replay === true && l1Replay.body.receipt.lease.leaseId === token1
+        && l1Replay.body.receipt.lease.expiresAt <= Date.now(), l1Replay.body);
+
+    const staleCommit = await call(url, "/worker/complete", {
+      opId: newOpId("stale-commit"), leaseId: token1, nodeKey: "takeover-key",
+      outcome: { ok: true, result: "should-be-rejected" },
+    });
+    check("old token cannot commit new progress after expiry", staleCommit.status === 409 && staleCommit.body.error.code === "LEASE_OBSOLETE", staleCommit.body);
+
+    // A new opId takes over; attempt bumps exactly once.
+    const op2 = newOpId("take-lease-2");
+    const l2 = await call(url, "/worker/lease", { opId: op2, workerId: "w-take2", ttlMs: 4000 });
+    check("new opId takes over the expired node", l2.body.receipt.lease.nodeKey === "takeover-key" && l2.body.receipt.lease.attempt === 2
+      && l2.body.receipt.lease.leaseId !== token1, l2.body);
+    const l2Replay = await call(url, "/worker/lease", { opId: op2, workerId: "w-take2", ttlMs: 4000 });
+    check("takeover receipt replays identically", l2Replay.body.replay === true && eq(l2Replay.body.receipt.lease, l2.body.receipt.lease));
+
+    // Repeated takeovers of the same node never duplicate persisted receipts.
+    await sleep(l2.body.receipt.lease.expiresAt - Date.now() + 350);
+    const op3 = newOpId("take-lease-3");
+    const l3 = await call(url, "/worker/lease", { opId: op3, workerId: "w-take3", ttlMs: 4000 });
+    check("a second takeover is a fresh lease", l3.body.receipt.lease.attempt === 3 && l3.body.receipt.lease.leaseId !== l2.body.receipt.lease.leaseId, l3.body);
+    await call(url, "/worker/complete", {
+      opId: newOpId("takeover-final"), leaseId: l3.body.receipt.lease.leaseId,
+      nodeKey: "takeover-key", outcome: { ok: true, result: { takenOver: 3 } },
+    });
+    await waitForRequest(url, takeoverReqId);
+    await waitForEmpty(url);
+
+    // ---- Part D: replay survives a service restart -------------------------
+    const restartSetup = await submit(url, ["restart-lease-key"], newOpId("restart-lease-submit"));
+    const restartReqId = restartSetup.body.receipt.items[0].requestId;
+    const restartOp = newOpId("restart-lease-op");
+    const before = await call(url, "/worker/lease", { opId: restartOp, workerId: "w-restart-lease", ttlMs: 60_000 });
+    check("lease acquired before restart", before.status === 200 && before.body.receipt.lease.nodeKey === "restart-lease-key", before.body);
+    await srv.stop("SIGKILL");
+
+    const restarted = await startServer(dir, { MAX_ACTIVE_REQUESTS: "8" });
+    try {
+      const afterRestart = await call(restarted.url, "/worker/lease", { opId: restartOp, workerId: "w-restart-lease", ttlMs: 60_000 });
+      check("same opId replays the identical lease after a service restart",
+        afterRestart.body.replay === true && eq(afterRestart.body.receipt.lease, before.body.receipt.lease),
+        { before: before.body, after: afterRestart.body });
+      // The replayed (durable) token still commits the work exactly once.
+      await call(restarted.url, "/worker/complete", {
+        opId: newOpId("restart-lease-complete"),
+        leaseId: afterRestart.body.receipt.lease.leaseId,
+        nodeKey: "restart-lease-key",
+        outcome: { ok: true, result: { restarted: true } },
+      });
+      await waitForRequest(restarted.url, restartReqId);
+      await waitForEmpty(restarted.url);
+
+      // ---- Part E: replay survives active-graph cleanup with child results --
+      const parentSubmit = await submit(restarted.url, ["parent-one"], newOpId("parent-submit"));
+      const parentReqId = parentSubmit.body.receipt.items[0].requestId;
+      const fanOp = newOpId("fan-lease");
+      const fanLease = await call(restarted.url, "/worker/lease", { opId: fanOp, workerId: "w-fan", ttlMs: 60_000 });
+      check("parent fanout node leased", fanLease.body.receipt.lease.nodeKey === "parent-one", fanLease.body);
+      await call(restarted.url, "/worker/declare", {
+        opId: newOpId("fan-declare"), leaseId: fanLease.body.receipt.lease.leaseId,
+        nodeKey: "parent-one", childKeys: ["shared-child"],
+      });
+      const childLease = await call(restarted.url, "/worker/lease", { opId: newOpId("child-lease"), workerId: "w-fan", ttlMs: 60_000 });
+      check("declared child becomes runnable", childLease.body.receipt.lease.nodeKey === "shared-child", childLease.body);
+      await call(restarted.url, "/worker/complete", {
+        opId: newOpId("child-complete"), leaseId: childLease.body.receipt.lease.leaseId,
+        nodeKey: "shared-child", outcome: { ok: true, result: 7 },
+      });
+      // Parent resumes runnable with the full child result set.
+      const resumed = await call(restarted.url, "/worker/lease", { opId: newOpId("resumed-lease"), workerId: "w-fan", ttlMs: 60_000 });
+      const resumedView = resumed.body.receipt.lease;
+      check("resumed parent lease carries complete child results",
+        resumedView.nodeKey === "parent-one" && eq(resumedView.childResults, { "shared-child": 7 }), resumedView);
+
+      // Finish everything so the active graph is cleaned up (nodes + edges gone).
+      await call(restarted.url, "/worker/complete", {
+        opId: newOpId("parent-complete"), leaseId: resumedView.leaseId,
+        nodeKey: "parent-one", outcome: { ok: true, result: 7 },
+      });
+      await waitForRequest(restarted.url, parentReqId);
+      await waitForEmpty(restarted.url);
+      const drained = await get(restarted.url, "/debug/active");
+      check("active graph fully cleaned up", drained.body.nodes.length === 0 && drained.body.edges.length === 0, drained.body);
+
+      // Repeated takeovers of one node persist one receipt row per lease op;
+      // replays and retakes never multiply the stored child-result copies.
+      const { DatabaseSync } = await import("node:sqlite");
+      const roDb = new DatabaseSync(dbPath, { readOnly: true });
+      const receiptCount = (roDb.prepare("SELECT COUNT(*) AS n FROM lease_receipts").get() as { n: number }).n;
+      const distinctLeaseOps = (roDb.prepare("SELECT COUNT(DISTINCT op_id) AS n FROM lease_receipts").get() as { n: number }).n;
+      const fanRows = (roDb.prepare("SELECT COUNT(*) AS n FROM lease_receipts WHERE op_id IN (?, ?)").all(fanOp, resumed.body.opId) as { n: number }[])
+        .reduce((acc, row) => acc + row.n, 0);
+      check("one persisted lease receipt per lease op (replays create no copies)", receiptCount === distinctLeaseOps,
+        { receiptCount, distinctLeaseOps });
+      check("parent's two leases (declare + resume) stored exactly two snapshots despite takeovers", fanRows === 2, { fanRows });
+      roDb.close();
+
+      // The historical lease receipts still replay with the full snapshots.
+      const replayResumed = await call(restarted.url, "/worker/lease", { opId: newOpId("will-not-match"), workerId: "w-fan", ttlMs: 60_000 });
+      check("unknown opId after drain gets an empty lease, not old work", replayResumed.status === 204, replayResumed.body);
+      const replayChild = await call(restarted.url, "/worker/lease", { opId: fanOp, workerId: "w-fan", ttlMs: 60_000 });
+      check("parent's first lease receipt replays after graph cleanup",
+        replayChild.body.replay === true && replayChild.body.receipt.lease.leaseId === fanLease.body.receipt.lease.leaseId,
+        replayChild.body);
+      const opLookup = await get(restarted.url, `/ops?opId=${encodeURIComponent(resumed.body.opId)}`);
+      check("resumed lease op still serves the complete child-results snapshot after cleanup",
+        opLookup.body.replay === true && eq(opLookup.body.receipt.lease.childResults, { "shared-child": 7 }),
+        opLookup.body);
+      const emptyLookup = await get(restarted.url, `/ops?opId=${encodeURIComponent(emptyOp)}`);
+      check("empty lease receipt remains retrievable as an empty snapshot",
+        emptyLookup.body.kind === "lease" && emptyLookup.body.receipt.lease === null, emptyLookup.body);
+    } finally {
+      await restarted.handle.stop();
+    }
+  } finally {
+    await srv.stop().catch(() => {});
+  }
+}
+
 // --------------------------------------------------------------------- main
 
 async function main(): Promise<void> {
@@ -667,6 +865,9 @@ async function main(): Promise<void> {
     server = await startServer(main2Dir, { MAX_ACTIVE_REQUESTS: "8" });
     await scenario9_WorkerCrashAndFlaky(server.url, crashDir);
     await scenario8_CapacityAndHistory();
+
+    const leaseDir = await mkdtemp(path.join(tmpdir(), "compute-queue-lease-"));
+    await scenario10_LeaseReceiptReplay(leaseDir);
   } catch (err) {
     failures++;
     console.log(C.red("\nFATAL: " + (err instanceof Error ? err.stack : String(err))));

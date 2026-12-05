@@ -29,6 +29,17 @@ export interface LeaseView {
   expiresAt: number;
 }
 
+/**
+ * Durable receipt of one lease operation. `lease` is null when the call found
+ * nothing runnable; a replay of that same opId keeps returning null even if
+ * runnable work appears later. When granted, the view (including the complete
+ * child-results snapshot) is stored verbatim, so replays survive restarts and
+ * active-graph cleanup without renewing the lease or bumping `attempt`.
+ */
+export interface LeaseReceipt {
+  lease: LeaseView | null;
+}
+
 export interface SubmitItemResult {
   key: string;
   requestId: string;
@@ -43,7 +54,7 @@ export interface ReceiptEnvelope<T> {
   /** Monotonic server sequence; explains the real commit order. */
   seq: number;
   opId: string;
-  kind: "submit" | "cancel" | "complete" | "declare" | "abandon";
+  kind: "submit" | "cancel" | "complete" | "declare" | "abandon" | "lease";
   replay: boolean;
   receipt: T;
 }

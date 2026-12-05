@@ -148,12 +148,28 @@ Pass the tuple back as `cursorSeq` and `cursorRequestId` to fetch the next page.
 
 **Lease** — `POST /worker/lease`
 ```jsonc
-{ "workerId": "w1", "ttlMs": 10000 }
+{ "opId": "op-lease-1", "workerId": "w1", "ttlMs": 10000 }
 // 204 when nothing is runnable, otherwise:
-// 200 { seq, lease: { leaseId, nodeKey, payload, attempt, childResults, expiresAt } }
+// 200 { seq, opId, kind:"lease", replay:false,
+//       receipt:{ lease: { leaseId, nodeKey, payload, attempt, childResults, expiresAt } } }
 ```
+Like every mutation, leasing is an idempotent `opId` operation. The whole lease
+view — including the complete `childResults` snapshot — is stored in a durable
+`lease_receipts` row when the call first commits. Retrying the **same** `opId`
+after a lost response replays that exact receipt (`"replay": true`, same `seq`,
+same token and expiry): it never re-leases, never renews the TTL and never
+bumps `attempt`. An opId that found nothing runnable keeps returning `204` on
+replay even after new work appears, so a worker that got an empty answer polls
+again with a **fresh** opId. The stored snapshot also survives a service
+restart and active-graph cleanup (node/edge deletion), so the replay still
+carries the original lease and full child results; when that lease has since
+expired, the worker discards the stale receipt and uses a new opId, and the old
+token is rejected (`409 LEASE_OBSOLETE`) for any new progress. Each takeover
+writes exactly one receipt row, so the number of persisted child-result copies
+does not grow with the number of takeovers.
 Expired leases are reclaimed to `runnable` first (also by a periodic sweep), so
-a timed-out lease can be stolen. `attempt` increments on each lease.
+a timed-out lease can be stolen. `attempt` increments only when a new lease op
+actually acquires the node.
 
 **Complete** — `POST /worker/complete`
 ```jsonc
@@ -190,6 +206,10 @@ a failure propagates up the graph, failing every dependent top-level request.
 - `nodes` holds only computations currently needed; `edges` only active edges;
   `request_roots` links live requests to their roots. Finished history lives in
   `requests` / `ops` and is never read by the hot path.
+- Lease receipts live outside the active graph: `lease_receipts` keeps one row
+  per lease operation with the verbatim lease view and its child-results
+  snapshot, so replays stay available after the corresponding nodes and edges
+  have been deactivated (one snapshot per lease, never duplicated by takeovers).
 - Each node has a `retain` counter = live requests rooted at it + incoming
   edges from active parents. When it reaches zero the node is deleted and the
   release cascades through the graph (cancellation, failure, and success all
@@ -216,11 +236,12 @@ npm test            # node bin/run-ts.js test/harness.ts
 
 Spawns real queue servers and real independent worker processes (including
 hard-killed and replacement workers), and prints readable PASS/FAIL output for
-nine scenarios covering the happy path with one worker, same-key sharing,
+eleven scenarios covering the happy path with one worker, same-key sharing,
 cycles, cancellation, lease takeover and stale-token rejection, idempotency and
-concurrency, restart durability, crash/flaky recovery, and capacity plus
-history-independent performance. It finishes in well under 80 seconds
-(typically ~15 seconds on Node 22).
+concurrency, restart durability, crash/flaky recovery, capacity plus
+history-independent performance, and durable lease-receipt replay after lost
+responses, expiry takeovers and graph cleanup. It finishes in well under 80
+seconds (typically ~20 seconds on Node 22).
 
 Seed a large finished history on demand:
 
