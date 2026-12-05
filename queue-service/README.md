@@ -24,6 +24,20 @@ the built-in `node:sqlite` storage engine.
   same key later starts a fresh computation.
 - Leases have a TTL: after timeout another process may take over, and only the
   currently valid lease may commit new progress.
+- **SIGTERM handoff grace.** A worker process has a unique per-boot `instanceId`
+  in addition to its logical `WORKER_ID` name. On SIGTERM it asks the service to
+  persist one shutdown confirmation per instance with a first-confirmed deadline
+  (`confirmedAt + graceMs`). From that confirmation on, the service grants no new
+  leases to that exact process instance, while a **same-named replacement**
+  (same `WORKER_ID`, new `instanceId`) keeps leasing normally. Already-granted
+  leases stay committable during the grace; a lease becomes takeover-able at
+  `min(lease.expiresAt, drain.deadlineAt)`, at which point the old token is
+  rejected. The worker keeps driving in-flight claims/reports and exits early
+  once they settle (with a grace+slack backstop). Repeated SIGTERMs and a
+  service restart both reuse the first deadline (the drain row is durable), and
+  the confirmation writes one `worker_drains` row plus one idempotent `ops` row
+  per process — never one record per lease. Committed progress, opId receipt
+  replay and shared-dependency behavior are unchanged.
 - Every mutation is serialized and stamped with a monotonic `seq`, so all
   receipts and query results are explainable by one real commit order.
 - Progress is durable: restart restores it, and retrying an operation with the
@@ -45,6 +59,8 @@ src/store.ts    SQLite-backed state machine (graph, leases, retainers, receipts)
 src/server.ts   HTTP queue service (single owner of the database)
 src/worker.ts   independent worker process; drives everything over HTTP
 fixtures/*.json declarative computation behaviors used by the tests
+           (handoff-old.json / handoff-new.json drive the SIGTERM replacement
+            and restart-handoff scenarios)
 test/harness.ts end-to-end scenarios (normal, concurrency, failure recovery)
 test/seed-history.ts  fills a database with finished historical requests
 bin/run-ts.js   launches a TS entry with the SQLite flag enabled
@@ -88,6 +104,8 @@ Environment variables:
 | `FIXTURE_PATH` (worker)| none (default behavior) | JSON map of key -> computation behavior        |
 | `POLL_MS` (worker)     | `100`                   | idle poll interval                             |
 | `WORKER_CONCURRENCY`   | `1`                      | parallel leases handled by one worker process |
+| `WORKER_INSTANCE_ID` (worker) | generated `WORKER_ID-<pid>-<random>` | stable identity of one process boot; drain gating keys on it, not on `WORKER_ID` |
+| `WORKER_DRAIN_GRACE_MS` (worker) | `10000`       | handoff grace requested at SIGTERM (also accepted as `SHUTDOWN_GRACE_MS`); the service stores the first-confirmed deadline |
 
 ### Worker fixture behaviors
 
@@ -148,22 +166,46 @@ Pass the tuple back as `cursorSeq` and `cursorRequestId` to fetch the next page.
 
 **Lease** — `POST /worker/lease`
 ```jsonc
-{ "workerId": "w1", "ttlMs": 10000 }
-// 204 when nothing is runnable, otherwise:
-// 200 { seq, lease: { leaseId, nodeKey, payload, attempt, childResults, expiresAt } }
+{ "workerId": "w1", "instanceId": "w1-4821-9f3a2c", "ttlMs": 10000 }
+// 204 when nothing is runnable (or when this exact instance has confirmed
+// shutdown and is inside its drain), otherwise:
+// 200 { seq, lease: { leaseId, nodeKey, payload, attempt, childResults,
+//                     expiresAt, instanceId } }
 ```
-Expired leases are reclaimed to `runnable` first (also by a periodic sweep), so
-a timed-out lease can be stolen. `attempt` increments on each lease.
+`instanceId` is the per-process identity (the worker sends one automatically;
+calls without it behave as before and are not drain-gated). Expired leases and
+leases of drain-deadline-elapsed instances are reclaimed to `runnable` first
+(also by a periodic sweep), so a timed-out or grace-expired lease can be
+stolen. `attempt` increments on each lease.
+
+**Confirm shutdown / handoff drain** — `POST /worker/shutdown`
+```jsonc
+{ "opId": "shutdown-w1-4821-9f3a2c",
+  "workerId": "w1", "instanceId": "w1-4821-9f3a2c", "graceMs": 10000 }
+// 200 -> { seq, opId, kind:"shutdown", replay:false,
+//          receipt: { instanceId, workerId, confirmedAt, graceMs, deadlineAt, confirmSeq } }
+```
+The first confirmation for an `instanceId` persists one `worker_drains` row and
+the receipt's `deadlineAt = confirmedAt + graceMs`. Repeating the same `opId`
+replays the original envelope; re-confirming the same instance with a fresh
+`opId` also returns the first deadline as a replay and writes no new drain row.
+A service restart reads the same row and keeps the deadline. While
+`deadlineAt` is in the future the instance's existing leases remain valid
+(their own TTL is the other bound); once `min(leaseExpiresAt, deadlineAt)`
+passes the leases are reclaimed and old tokens get `409 LEASE_OBSOLETE`.
 
 **Complete** — `POST /worker/complete`
 ```jsonc
 { "opId": "op-3", "leaseId": 7, "nodeKey": "k",
   "outcome": { "ok": true,  "result": <json> } }
 // or     { "ok": false, "error": { "code", "message" } }
-// 409 LEASE_OBSOLETE if the token is unknown, no longer current, or expired
+// 409 LEASE_OBSOLETE if the token is unknown, no longer current, expired,
+// or its owning instance's drain grace deadline has passed
 ```
 A success finalizes requests rooted at the node and resumes waiting parents;
 a failure propagates up the graph, failing every dependent top-level request.
+A completion already committed under an opId still replays its original receipt
+even if the lease has since been taken over.
 
 **Declare sub-computations (atomic)** — `POST /worker/declare`
 ```jsonc
@@ -181,8 +223,13 @@ a failure propagates up the graph, failing every dependent top-level request.
 
 **Active graph (observability)** — `GET /debug/active`
 ```jsonc
-{ nodes: [{nodeKey,state,retain,attempt,result,error,leaseId,workerId,leaseExpiresAt}],
+{ nodes: [{nodeKey,state,retain,attempt,result,error,leaseId,workerId,instanceId,leaseExpiresAt}],
   edges: [{parent, child}] }
+```
+
+**Drain confirmations (observability)** — `GET /debug/drains`
+```jsonc
+{ drains: [{ instanceId, workerId, confirmedAt, graceMs, deadlineAt, confirmSeq }] }
 ```
 
 ## How the active graph stays small and fast
@@ -216,11 +263,15 @@ npm test            # node bin/run-ts.js test/harness.ts
 
 Spawns real queue servers and real independent worker processes (including
 hard-killed and replacement workers), and prints readable PASS/FAIL output for
-nine scenarios covering the happy path with one worker, same-key sharing,
+thirteen scenarios covering the happy path with one worker, same-key sharing,
 cycles, cancellation, lease takeover and stale-token rejection, idempotency and
-concurrency, restart durability, crash/flaky recovery, and capacity plus
-history-independent performance. It finishes in well under 80 seconds
-(typically ~15 seconds on Node 22).
+concurrency, restart durability, crash/flaky recovery, capacity plus
+history-independent performance, and the SIGTERM handoff grace trio: delayed
+late replies settling inside the grace with early clean exit, same-name
+replacement takeover at `min(lease TTL, grace deadline)` on both orderings, and
+protocol edge cases plus restart handoff with the first-confirmed deadline
+preserved and per-instance record-count bounds. It finishes in about 30 seconds
+on Node 22.
 
 Seed a large finished history on demand:
 

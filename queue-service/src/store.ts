@@ -20,6 +20,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { ErrorCodes } from "./types.ts";
 import type {
+  DrainView,
   LeaseView,
   NodeState,
   ReceiptEnvelope,
@@ -49,10 +50,20 @@ interface NodeRow {
   error: string | null;
   lease_id: number | null;
   worker_id: string | null;
+  instance_id: string | null;
   lease_expires_at: number | null;
   attempt: number;
   created_at: number;
   updated_at: number;
+}
+
+interface DrainRow {
+  instance_id: string;
+  worker_id: string;
+  confirmed_at: number;
+  grace_ms: number;
+  deadline_at: number;
+  confirm_seq: number;
 }
 
 type Row = Record<string, unknown>;
@@ -136,12 +147,14 @@ export class Store {
         error TEXT,
         lease_id INTEGER,
         worker_id TEXT,
+        instance_id TEXT,
         lease_expires_at INTEGER,
         attempt INTEGER NOT NULL,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_nodes_state ON nodes(state, lease_expires_at);
+      CREATE INDEX IF NOT EXISTS idx_nodes_instance ON nodes(instance_id) WHERE state='leased';
       CREATE TABLE IF NOT EXISTS edges (
         parent_key TEXT NOT NULL,
         child_key TEXT NOT NULL,
@@ -154,7 +167,26 @@ export class Store {
         PRIMARY KEY (request_id, node_key)
       );
       CREATE INDEX IF NOT EXISTS idx_roots_node ON request_roots(node_key);
+      -- One durable handoff confirmation per worker *process* instance. A process
+      -- that reuses WORKER_ID (a same-name replacement) gets a fresh instance_id
+      -- and therefore its own row; repeating SIGTERM confirmations or restarting
+      -- the service never moves deadline_at off the first confirmation. The row
+      -- count is independent of how many leases that process held.
+      CREATE TABLE IF NOT EXISTS worker_drains (
+        instance_id TEXT PRIMARY KEY,
+        worker_id TEXT NOT NULL,
+        confirmed_at INTEGER NOT NULL,
+        grace_ms INTEGER NOT NULL,
+        deadline_at INTEGER NOT NULL,
+        confirm_seq INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_drains_deadline ON worker_drains(deadline_at);
     `);
+    // Upgrade databases created before instance identity existed.
+    const nodeCols = this.db.prepare("PRAGMA table_info(nodes)").all() as { name: string }[];
+    if (!nodeCols.some((c) => c.name === "instance_id")) {
+      this.db.exec("ALTER TABLE nodes ADD COLUMN instance_id TEXT");
+    }
     const meta = this.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as
       | { value: string }
       | undefined;
@@ -346,39 +378,152 @@ export class Store {
   }
 
   /**
-   * Reclaim leases whose TTL has elapsed. This never acquires work itself;
-   * it only makes timed-out nodes runnable again so another worker can take
-   * over. Touches leased rows in the active graph only.
+   * Reclaim leases whose TTL has elapsed, plus leases of draining process
+   * instances whose first-confirmed handoff grace deadline has passed. The
+   * effective takeover time for a drained process is therefore
+   * min(lease_expires_at, drain.deadline_at). This never acquires work itself;
+   * it only makes nodes runnable again so another worker can take over. Touches
+   * leased rows in the active graph only.
    */
   async expireLeases(now: number): Promise<number> {
     return this.locked(() =>
       this.tx(() => {
-        const res = this.prep(
-          "UPDATE nodes SET state='runnable', lease_id=NULL, worker_id=NULL, lease_expires_at=NULL, updated_at=? " +
-            "WHERE state='leased' AND lease_expires_at <= ?",
-        ).run(now, now);
-        return res.changes;
+        const expired = this.reclaimExpiredLeases(now);
+        const drained = this.reclaimDrainedLeases(now);
+        return expired + drained;
+      }),
+    );
+  }
+
+  /** Reclaim leases whose own TTL deadline has passed. Returns row count. */
+  private reclaimExpiredLeases(now: number): number {
+    return this.prep(
+      "UPDATE nodes SET state='runnable', lease_id=NULL, worker_id=NULL, instance_id=NULL, " +
+        "lease_expires_at=NULL, updated_at=? " +
+        "WHERE state='leased' AND lease_expires_at <= ?",
+    ).run(now, now).changes;
+  }
+
+  /**
+   * Reclaim leases owned by a process instance whose drain grace deadline has
+   * arrived. The drain row stays on disk (it is the durable first-confirmation
+   * record and is what keeps the old token rejected), but the leased rows are
+   * released for takeover. Returns row count.
+   */
+  private reclaimDrainedLeases(now: number): number {
+    return this.prep(
+      "UPDATE nodes SET state='runnable', lease_id=NULL, worker_id=NULL, instance_id=NULL, " +
+        "lease_expires_at=NULL, updated_at=? " +
+        "WHERE state='leased' AND instance_id IN " +
+        "(SELECT instance_id FROM worker_drains WHERE deadline_at <= ?)",
+    ).run(now, now).changes;
+  }
+
+  private getDrain(instanceId: string): DrainRow | undefined {
+    return this.prep("SELECT * FROM worker_drains WHERE instance_id=?").get(instanceId) as
+      | DrainRow
+      | undefined;
+  }
+
+  private drainView(row: DrainRow): DrainView {
+    return {
+      instanceId: row.instance_id,
+      workerId: row.worker_id,
+      confirmedAt: row.confirmed_at,
+      graceMs: row.grace_ms,
+      deadlineAt: row.deadline_at,
+      confirmSeq: row.confirm_seq,
+    };
+  }
+
+  /**
+   * Record a worker process's confirmed shutdown/handoff.
+   *
+   * Idempotency has two layers: the client opId replays the original receipt
+   * like every other mutation, and a repeated confirmation for the same
+   * instance (even with a fresh opId, e.g. a second SIGTERM) keeps the FIRST
+   * deadline. The method inserts at most one worker_drains row per instance
+   * and at most one ops row per confirmation op — never one per lease. The
+   * row is durable, so a service restart resumes the same deadline.
+   */
+  async confirmShutdown(
+    opId: string,
+    workerId: string,
+    instanceId: string,
+    graceMs: number,
+    now: number,
+  ): Promise<ReceiptEnvelope<DrainView>> {
+    return this.locked(() =>
+      this.tx(() => {
+        const existing = this.getOpRow(opId);
+        if (existing) return this.envelopeFromRow(existing);
+
+        const prior = this.getDrain(instanceId);
+        if (prior) {
+          // Repeated shutdown signal / retried confirmation after the first
+          // commit: the first-confirmed deadline is authoritative. Replay the
+          // original confirmation receipt when its op row is still available,
+          // otherwise reconstruct the drain view. Nothing new is written, so
+          // the durable record count stays bounded by process instances.
+          const orig = this.prep(
+            "SELECT op_id FROM ops WHERE kind='shutdown' AND seq=? ORDER BY rowid LIMIT 1",
+          ).get(prior.confirm_seq) as { op_id: string } | undefined;
+          if (orig) {
+            const opRow = this.getOpRow(orig.op_id);
+            if (opRow) return this.envelopeFromRow(opRow);
+          }
+          return {
+            seq: prior.confirm_seq,
+            opId,
+            kind: "shutdown" as const,
+            replay: true,
+            receipt: this.drainView(prior),
+          };
+        }
+
+        const seq = this.nextSeq();
+        const deadlineAt = now + graceMs;
+        this.prep(
+          "INSERT INTO worker_drains(instance_id, worker_id, confirmed_at, grace_ms, deadline_at, confirm_seq) " +
+            "VALUES(?, ?, ?, ?, ?, ?)",
+        ).run(instanceId, workerId, now, graceMs, deadlineAt, seq);
+        return this.writeOp(opId, "shutdown", seq, now, {
+          instanceId,
+          workerId,
+          confirmedAt: now,
+          graceMs,
+          deadlineAt,
+          confirmSeq: seq,
+        } satisfies DrainView);
       }),
     );
   }
 
   /**
-   * Lease the next runnable computation. Expired leases are reclaimed first.
-   * Returns null when the active graph currently has nothing runnable.
+   * Lease the next runnable computation. Expired leases and leases of
+   * deadline-elapsed draining instances are reclaimed first. A process
+   * instance that has confirmed shutdown is never granted another lease: the
+   * gate keys on instanceId, so a same-named replacement (new instanceId, same
+   * WORKER_ID) is unaffected. Returns null when nothing is runnable or the
+   * requesting instance is draining.
    */
   async lease(
     workerId: string,
     ttlMs: number,
     now: number,
+    instanceId?: string,
   ): Promise<{ seq: number; lease: LeaseView } | null> {
     return this.locked(() =>
       this.tx(() => {
         // Opportunistic expiry: bounded by leased rows only, independent of
         // historical request/op volume.
-        this.prep(
-          "UPDATE nodes SET state='runnable', lease_id=NULL, worker_id=NULL, lease_expires_at=NULL, updated_at=? " +
-            "WHERE state='leased' AND lease_expires_at <= ?",
-        ).run(now, now);
+        this.reclaimExpiredLeases(now);
+        this.reclaimDrainedLeases(now);
+
+        // Confirmed-draining process: no NEW leases for this exact process.
+        // The row exists from the first confirmation and keeps this instance
+        // gated for its whole remaining life (the worker is exiting).
+        if (instanceId && this.getDrain(instanceId)) return null;
 
         const pick = this.prep(
           "SELECT node_key FROM nodes WHERE state='runnable' ORDER BY created_at, node_key LIMIT 1",
@@ -389,9 +534,9 @@ export class Store {
         const leaseId = this.nextLeaseId();
         const expiresAt = now + ttlMs;
         this.prep(
-          "UPDATE nodes SET state='leased', lease_id=?, worker_id=?, lease_expires_at=?, attempt=attempt+1, updated_at=? " +
+          "UPDATE nodes SET state='leased', lease_id=?, worker_id=?, instance_id=?, lease_expires_at=?, attempt=attempt+1, updated_at=? " +
             "WHERE node_key=? AND state='runnable'",
-        ).run(leaseId, workerId, expiresAt, now, pick.node_key);
+        ).run(leaseId, workerId, instanceId ?? null, expiresAt, now, pick.node_key);
         this.prep(
           "UPDATE requests SET state='running' WHERE state='queued' AND request_id IN " +
             "(SELECT request_id FROM request_roots WHERE node_key=?)",
@@ -415,6 +560,7 @@ export class Store {
             attempt: node.attempt,
             childResults,
             expiresAt,
+            instanceId: node.instance_id,
           },
         };
       }),
@@ -609,6 +755,7 @@ export class Store {
         error: parseJson(n.error),
         leaseId: n.lease_id,
         workerId: n.worker_id,
+        instanceId: n.instance_id,
         leaseExpiresAt: n.lease_expires_at,
       }));
       const edges = (this.prep("SELECT * FROM edges ORDER BY parent_key, child_key").all() as {
@@ -617,6 +764,15 @@ export class Store {
       }[]).map((e) => ({ parent: e.parent_key, child: e.child_key }));
       return { nodes, edges };
     });
+  }
+
+  /** Durable worker drain/handoff confirmations (test/observability helper). */
+  async debugDrains(): Promise<{ drains: DrainView[] }> {
+    return this.locked(() => ({
+      drains: (this.prep("SELECT * FROM worker_drains ORDER BY confirmed_at, instance_id").all() as DrainRow[]).map(
+        (r) => this.drainView(r),
+      ),
+    }));
   }
 
   async counts() {
@@ -717,6 +873,19 @@ export class Store {
         ErrorCodes.LEASE_OBSOLETE,
         `lease ${leaseId} on ${nodeKey} expired at ${node.lease_expires_at}`,
       );
+    }
+    // Handoff grace is an independent upper bound on token validity: whichever
+    // of the original lease TTL and the first-confirmed drain deadline comes
+    // first retires the old token. The reclaim UPDATE normally flips the node
+    // first; this check closes the gap between deadline and the next sweep.
+    if (node.instance_id) {
+      const drain = this.getDrain(node.instance_id);
+      if (drain && drain.deadline_at <= now) {
+        throw new StoreError(
+          ErrorCodes.LEASE_OBSOLETE,
+          `lease ${leaseId} on ${nodeKey} belongs to draining instance ${node.instance_id}; handoff deadline ${drain.deadline_at} passed`,
+        );
+      }
     }
   }
 

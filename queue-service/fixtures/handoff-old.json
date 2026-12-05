@@ -1,0 +1,10 @@
+{
+  "*": { "type": "value", "result": { "default": true } },
+  "drain-multi-1": { "type": "value", "result": { "lease": 1 } },
+  "drain-multi-2": { "type": "value", "result": { "lease": 2 } },
+  "drain-multi-3": { "type": "value", "result": { "lease": 3 } },
+  "grace-late": { "type": "sleep", "ms": 1500, "result": { "late": true, "by": "draining-old" } },
+  "takeover-lease-first": { "type": "sleep", "ms": 4000, "result": { "by": "old-draining-process" } },
+  "takeover-grace-first": { "type": "sleep", "ms": 2000, "result": { "by": "old-draining-process" } },
+  "rh-task": { "type": "sleep", "ms": 3000, "result": { "restartHandoff": true } }
+}

@@ -323,14 +323,184 @@ async function scenario3_Cycle(url: string): Promise<void> {
   }
 }
 
-async function waitForLeased(url: string, nodeKey: string, timeoutMs = 5000): Promise<void> {
+async function waitForLeased(url: string, nodeKey: string, timeoutMs = 5000): Promise<any> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const { body } = await get(url, "/debug/active");
-    if (body.nodes.some((n: any) => n.nodeKey === nodeKey && n.state === "leased")) return;
+    const node = body.nodes.find((n: any) => n.nodeKey === nodeKey && n.state === "leased");
+    if (node) return node;
     await sleep(60);
   }
   throw new Error(`node ${nodeKey} never reached leased state`);
+}
+
+// ------------------------------------------------------- drain/handoff helpers
+
+function jsonLogs(handle: ProcHandle): any[] {
+  const out: any[] = [];
+  for (const line of handle.logs) {
+    const stripped = line.startsWith("[stderr] ") ? line.slice("[stderr] ".length) : line;
+    try {
+      out.push(JSON.parse(stripped));
+    } catch {
+      // non-JSON lifecycle line (exit marker etc.)
+    }
+  }
+  return out;
+}
+
+async function waitForLog(
+  handle: ProcHandle,
+  pred: (event: any) => boolean,
+  timeoutMs = 10000,
+): Promise<any> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const hit = jsonLogs(handle).find(pred);
+    if (hit) return hit;
+    await sleep(25);
+  }
+  throw new Error(
+    `expected worker log event not seen within ${timeoutMs}ms; recent logs:\n${handle.logs.slice(-25).join("\n")}`,
+  );
+}
+
+async function workerPid(handle: ProcHandle): Promise<number> {
+  const ev = await waitForLog(handle, (e) => e.event === "started" && typeof e.pid === "number", 8000);
+  return ev.pid as number;
+}
+
+function killPid(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // already exited
+  }
+}
+
+async function waitForPidGone(pid: number, timeoutMs = 8000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ESRCH") return;
+      throw err;
+    }
+    await sleep(30);
+  }
+  throw new Error(`worker pid ${pid} still alive after ${timeoutMs}ms`);
+}
+
+async function waitForHandleExit(handle: ProcHandle, timeoutMs = 15000): Promise<void> {
+  if (handle.proc.exitCode !== null || handle.proc.signalCode !== null) return;
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("worker launcher did not exit in time")), timeoutMs);
+    handle.proc.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+/** Directly signal the real worker process (not the run-ts launcher group). */
+async function signalWorker(handle: ProcHandle, signal: NodeJS.Signals = "SIGTERM"): Promise<number> {
+  const pid = await workerPid(handle);
+  killPid(pid, signal);
+  return pid;
+}
+
+/** Force-clean a worker: SIGKILL the tracked pid and its process group. */
+async function reapWorker(handle: ProcHandle, pid?: number): Promise<void> {
+  if (pid !== undefined) {
+    killPid(pid, "SIGKILL");
+    await waitForPidGone(pid, 3000).catch(() => {});
+  }
+  await handle.stop("SIGKILL").catch(() => {});
+}
+
+async function waitForNodeInstance(
+  url: string,
+  nodeKey: string,
+  instanceId: string,
+  timeoutMs = 10000,
+): Promise<any> {
+  const deadline = Date.now() + timeoutMs;
+  let last: any = null;
+  while (Date.now() < deadline) {
+    const { body } = await get(url, "/debug/active");
+    const node = body.nodes.find((n: any) => n.nodeKey === nodeKey);
+    last = node;
+    if (node && node.state === "leased" && node.instanceId === instanceId) return node;
+    await sleep(50);
+  }
+  throw new Error(`node ${nodeKey} never leased by instance ${instanceId}; last=${JSON.stringify(last)}`);
+}
+
+async function waitForServerDown(url: string, timeoutMs = 6000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`${url}/health`);
+      if (!res.ok) {
+        await sleep(50);
+        continue;
+      }
+    } catch {
+      return; // connection refused / reset: service is down
+    }
+    await sleep(50);
+  }
+  throw new Error(`server at ${url} still reachable after ${timeoutMs}ms`);
+}
+
+async function startServerAtPort(
+  dir: string,
+  port: number,
+  overrides: Record<string, string> = {},
+): Promise<ProcHandle> {
+  await mkdir(dir, { recursive: true });
+  const dbPath = path.join(dir, "queue.sqlite");
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const handle = spawnNode(
+      ["src/server.ts"],
+      {
+        QUEUE_DB: dbPath,
+        PORT: String(port),
+        HOST: "127.0.0.1",
+        MAX_ACTIVE_REQUESTS: "8",
+        LEASE_TTL_MS: "2500",
+        ...overrides,
+      },
+      "server",
+    );
+    const url = `http://127.0.0.1:${port}`;
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      if (handle.logs.some((l) => l.includes("EADDRINUSE"))) break;
+      try {
+        const res = await fetch(`${url}/health`);
+        if (res.ok) return handle;
+      } catch {
+        // not up yet
+      }
+      await sleep(60);
+    }
+    await handle.stop().catch(() => {});
+    await sleep(400);
+  }
+  throw new Error(`server on fixed port ${port} did not start`);
+}
+
+async function sqliteScalar(dbPath: string, sql: string, ...params: unknown[]): Promise<number> {
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const row = db.prepare(sql).get(...params) as { n: number };
+    return Number(row.n);
+  } finally {
+    db.close();
+  }
 }
 
 async function scenario4_Cancel(url: string, dir: string): Promise<void> {
@@ -633,6 +803,457 @@ async function scenario9_WorkerCrashAndFlaky(url: string, dir: string): Promise<
   }
 }
 
+// ------------------------------------------- SIGTERM handoff grace scenarios
+
+async function scenario10_DrainGraceLateReply(url: string, dbPath: string): Promise<void> {
+  header("SIGTERM handoff grace (1/3): confirmed drain gates new leases, late reply settles, early clean exit");
+  const worker = startWorker(url, "handoff-old.json", "w-drain-late", {
+    LEASE_TTL_MS: "10000",
+    WORKER_DRAIN_GRACE_MS: "4000",
+  });
+  let pid: number | undefined;
+  try {
+    const started = await waitForLog(worker, (e) => e.event === "started", 8000);
+    pid = started.pid as number;
+    const instanceId = started.instanceId as string;
+    check("worker has a unique per-process instance id distinct from the worker name",
+      typeof instanceId === "string" && instanceId.startsWith("w-drain-late-"), started);
+
+    // Let this process hold several leases BEFORE the shutdown confirmation, so
+    // the durable record count can be checked against growing lease activity.
+    const multi = await submit(url, ["drain-multi-1", "drain-multi-2", "drain-multi-3"], newOpId("drain-multi"));
+    const multiIds = multi.body.receipt.items.map((i: any) => i.requestId) as string[];
+    const multiViews = await Promise.all(multiIds.map((id) => waitForRequest(url, id, 15000)));
+    check("three pre-shutdown leases completed by the process", multiViews.every((v) => v.state === "succeeded"), multiViews);
+
+    // A longer task is in flight when SIGTERM arrives.
+    const late = await submit(url, ["grace-late"], newOpId("drain-late-sub"));
+    const lateReqId = late.body.receipt.items[0].requestId as string;
+    const lateNode = await waitForLeased(url, "grace-late", 8000);
+    check("late-reply task is leased to this exact instance", lateNode.instanceId === instanceId, lateNode);
+
+    const sigAt = Date.now();
+    killPid(pid, "SIGTERM");
+    const confirmed = await waitForLog(
+      worker,
+      (e) => e.event === "shutdown-confirmed" && e.instanceId === instanceId,
+      8000,
+    );
+    const shutOpId = confirmed.opId as string;
+    const deadlineAt = confirmed.deadlineAt as number;
+    check("service confirmed the shutdown and returned the first deadline",
+      confirmed.replay === false && confirmed.graceMs === 4000 && typeof deadlineAt === "number", confirmed);
+
+    // A second SIGTERM must be absorbed by the worker and must not write a new
+    // confirmation or move the deadline.
+    killPid(pid, "SIGTERM");
+    await sleep(250);
+    check("repeated SIGTERM produced exactly one confirmation",
+      jsonLogs(worker).filter((e) => e.event === "shutdown-confirmed").length === 1);
+    check("repeated SIGTERM logged as duplicate",
+      jsonLogs(worker).some((e) => e.event === "shutdown-signal-again"));
+
+    // After confirmation the service must refuse NEW leases to THIS process...
+    const gateProof = await submit(url, ["drain-gate-proof"], newOpId("drain-gate-sub"));
+    const gateReqId = gateProof.body.receipt.items[0].requestId as string;
+    const gated = await call(url, "/worker/lease", { workerId: "w-drain-late", instanceId, ttlMs: 1000 });
+    check("new lease to the confirmed-draining instance is refused (204)", gated.status === 204, gated.status);
+    const activeSnap = await get(url, "/debug/active");
+    check("the runnable proof key stays available for other processes",
+      activeSnap.body.nodes.some((n: any) => n.nodeKey === "drain-gate-proof" && n.state === "runnable"));
+
+    // ...while replaying the same confirmation op returns the original receipt.
+    const replayShut = await call(url, "/worker/shutdown", {
+      opId: shutOpId, workerId: "w-drain-late", instanceId, graceMs: 4000,
+    });
+    check("shutdown opId replay returns the original seq and deadline",
+      replayShut.body.replay === true
+        && replayShut.body.seq === confirmed.seq
+        && replayShut.body.receipt.deadlineAt === deadlineAt,
+      replayShut.body);
+
+    const drains = (await get(url, "/debug/drains")).body.drains as any[];
+    const drainRow = drains.find((d) => d.instanceId === instanceId);
+    check("durable drain record is observable with the confirmed deadline",
+      !!drainRow && drainRow.deadlineAt === deadlineAt && drainRow.graceMs === 4000, drainRow);
+
+    // Remove the gate-proof request so it does not linger in the active graph.
+    const gateCancel = await call(url, "/cancel", { opId: newOpId("drain-gate-cancel"), requestId: gateReqId });
+    check("gate-proof request cancelled for graph hygiene",
+      gateCancel.status === 200 && gateCancel.body.receipt.state === "cancelled", gateCancel.body);
+
+    // The already-granted task's delayed report (1.5s fixture sleep) is still
+    // accepted inside the grace window and the request succeeds.
+    const lateView = await waitForRequest(url, lateReqId, 15000);
+    check("already-granted task with a late reply completes during grace",
+      lateView.state === "succeeded" && eq(lateView.result, { late: true, by: "draining-old" }), lateView);
+    await waitForLog(
+      worker,
+      (e) => e.event === "completed" && e.node === "grace-late" && e.status === 200,
+      8000,
+    );
+
+    // The worker settles its receipts and exits on its own, well before the
+    // grace backstop (grace 4000 + 2000 safety = 6000ms after SIGTERM).
+    await waitForHandleExit(worker, 12000);
+    await waitForPidGone(pid, 5000).catch(() => {});
+    const exitEv = jsonLogs(worker).filter((e) => e.event === "worker-exit").pop();
+    const exitDelay = Date.now() - sigAt;
+    check("worker exited code 0 with reason settled after flushing work",
+      exitEv?.code === 0 && exitEv?.reason === "settled", exitEv);
+    check(`early exit before the grace backstop (${exitDelay}ms < 6000ms)`, exitDelay < 6000, { exitDelay });
+
+    // Persistent record count is per process instance, not per lease: four
+    // completed lease actions produced four complete ops but exactly one drain
+    // row and one shutdown op row.
+    const drainRows = await sqliteScalar(dbPath, "SELECT COUNT(*) AS n FROM worker_drains WHERE instance_id=?", instanceId);
+    const shutOps = await sqliteScalar(dbPath, "SELECT COUNT(*) AS n FROM ops WHERE kind='shutdown' AND op_id=?", shutOpId);
+    const completeOps = await sqliteScalar(dbPath, "SELECT COUNT(*) AS n FROM ops WHERE op_id LIKE ?", "op_w-drain-late_%_complete");
+    check("exactly one durable drain record for the process", drainRows === 1, { drainRows });
+    check("exactly one shutdown op record despite repeated signals/replays", shutOps === 1, { shutOps });
+    check("lease progress records grow with leases (4) while shutdown records do not", completeOps === 4, { completeOps });
+  } finally {
+    await reapWorker(worker, pid);
+  }
+}
+
+async function scenario11_SameNameReplacement(url: string): Promise<void> {
+  header("SIGTERM handoff grace (2/3): same-name replacement claims work; takeover at min(grace, lease TTL); old token invalid");
+
+  // ---- 11a: the ORIGINAL LEASE TTL (3s) expires before the 7s grace --------
+  {
+    const oldW = startWorker(url, "handoff-old.json", "w-samename", {
+      WORKER_INSTANCE_ID: "inst-samename-old",
+      LEASE_TTL_MS: "3000",
+      WORKER_DRAIN_GRACE_MS: "7000",
+    });
+    let oldPid: number | undefined;
+    let repW: ProcHandle | null = null;
+    let repPid: number | undefined;
+    try {
+      oldPid = (await waitForLog(
+        oldW, (e) => e.event === "started" && e.instanceId === "inst-samename-old", 8000,
+      )).pid as number;
+
+      const sub = await submit(url, ["takeover-lease-first"], newOpId("same-name-lease-first"));
+      const reqId = sub.body.receipt.items[0].requestId as string;
+      const oldNode = await waitForLeased(url, "takeover-lease-first", 8000);
+      check("old process holds the lease under the shared WORKER_ID name",
+        oldNode.workerId === "w-samename" && oldNode.instanceId === "inst-samename-old", oldNode);
+      const oldLeaseId = oldNode.leaseId as number;
+
+      killPid(oldPid, "SIGTERM");
+      const conf = await waitForLog(
+        oldW, (e) => e.event === "shutdown-confirmed" && e.instanceId === "inst-samename-old", 8000,
+      );
+      const oldDeadline = conf.deadlineAt as number;
+
+      // Replacement process: SAME worker name, NEW instance identity.
+      repW = startWorker(url, "handoff-new.json", "w-samename", {
+        WORKER_INSTANCE_ID: "inst-samename-new",
+        LEASE_TTL_MS: "3000",
+        WORKER_DRAIN_GRACE_MS: "3000",
+      });
+      repPid = (await waitForLog(
+        repW, (e) => e.event === "started" && e.instanceId === "inst-samename-new", 8000,
+      )).pid as number;
+
+      // It must claim and finish brand-new work normally while the old instance
+      // is still inside its (longer) grace.
+      const quick = await submit(url, ["same-quick"], newOpId("same-name-quick"));
+      const quickView = await waitForRequest(url, quick.body.receipt.items[0].requestId, 10000);
+      check("same-named replacement claims and completes fresh work during old grace",
+        quickView.state === "succeeded" && eq(quickView.result, { quick: true }), quickView);
+
+      // The old lease TTL fires first (~3s); the replacement steals the node.
+      const taken = await waitForNodeInstance(url, "takeover-lease-first", "inst-samename-new", 12000);
+      check("remaining task taken over by the same-name replacement with a new token",
+        taken.leaseId !== oldLeaseId && taken.workerId === "w-samename", { oldLeaseId, taken });
+      check("takeover is driven by lease TTL, before the longer grace deadline",
+        Date.now() < oldDeadline + 1500, { now: Date.now(), oldDeadline });
+
+      const view = await waitForRequest(url, reqId, 20000);
+      check("taken-over task succeeds with the replacement fixture result",
+        view.state === "succeeded" && eq(view.result, { by: "same-name-replacement" }), view);
+
+      const rejected = await waitForLog(
+        oldW,
+        (e) => e.event === "completed" && e.node === "takeover-lease-first" && e.status === 409,
+        12000,
+      );
+      check("old process late report is rejected LEASE_OBSOLETE after TTL takeover",
+        rejected?.error === "LEASE_OBSOLETE", rejected);
+      await waitForHandleExit(oldW, 12000);
+      const exitEv = jsonLogs(oldW).filter((e) => e.event === "worker-exit").pop();
+      check("old draining process exits cleanly (reason settled)", exitEv?.code === 0 && exitEv?.reason === "settled", exitEv);
+    } finally {
+      await reapWorker(oldW, oldPid);
+      if (repW) await reapWorker(repW, repPid);
+    }
+  }
+
+  // ---- 11b: the SHORT GRACE (1.5s) expires before the 20s lease TTL --------
+  {
+    const oldGf = startWorker(url, "handoff-old.json", "w-gracefirst", {
+      WORKER_INSTANCE_ID: "inst-gf-old",
+      LEASE_TTL_MS: "20000",
+      WORKER_DRAIN_GRACE_MS: "1500",
+    });
+    let oldPid: number | undefined;
+    let repGf: ProcHandle | null = null;
+    let repPid: number | undefined;
+    try {
+      oldPid = (await waitForLog(
+        oldGf, (e) => e.event === "started" && e.instanceId === "inst-gf-old", 8000,
+      )).pid as number;
+
+      const sub = await submit(url, ["takeover-grace-first"], newOpId("same-name-grace"));
+      const reqId = sub.body.receipt.items[0].requestId as string;
+      const oldNode = await waitForLeased(url, "takeover-grace-first", 8000);
+      check("grace-first old process holds a lease whose TTL is far beyond grace",
+        oldNode.instanceId === "inst-gf-old" && typeof oldNode.leaseExpiresAt === "number"
+          && oldNode.leaseExpiresAt - Date.now() > 15000, oldNode);
+      const oldLeaseId = oldNode.leaseId as number;
+
+      killPid(oldPid, "SIGTERM");
+      const conf = await waitForLog(
+        oldGf, (e) => e.event === "shutdown-confirmed" && e.instanceId === "inst-gf-old", 8000,
+      );
+      const gfDeadline = conf.deadlineAt as number;
+
+      repGf = startWorker(url, "handoff-new.json", "w-gracefirst", {
+        WORKER_INSTANCE_ID: "inst-gf-new",
+        LEASE_TTL_MS: "20000",
+      });
+      repPid = (await waitForLog(
+        repGf, (e) => e.event === "started" && e.instanceId === "inst-gf-new", 8000,
+      )).pid as number;
+
+      const taken = await waitForNodeInstance(url, "takeover-grace-first", "inst-gf-new", 10000);
+      check("grace deadline reclaims the long-TTL lease for the same-name replacement",
+        taken.leaseId !== oldLeaseId && taken.workerId === "w-gracefirst", { oldLeaseId, taken });
+      check("replacement observes the takeover at/after the first-confirmed grace deadline",
+        Date.now() >= gfDeadline - 500, { now: Date.now(), gfDeadline });
+
+      const view = await waitForRequest(url, reqId, 15000);
+      check("grace-first task completes with the replacement result",
+        view.state === "succeeded" && eq(view.result, { by: "grace-deadline-replacement" }), view);
+
+      const rejected = await waitForLog(
+        oldGf,
+        (e) => e.event === "completed" && e.node === "takeover-grace-first" && e.status === 409,
+        10000,
+      );
+      check("old token is invalid immediately at the grace deadline (LEASE_OBSOLETE)",
+        rejected?.error === "LEASE_OBSOLETE", rejected);
+      await waitForHandleExit(oldGf, 10000);
+      const exitEv = jsonLogs(oldGf).filter((e) => e.event === "worker-exit").pop();
+      check("grace-first old process exits settled", exitEv?.code === 0 && exitEv?.reason === "settled", exitEv);
+    } finally {
+      await reapWorker(oldGf, oldPid);
+      if (repGf) await reapWorker(repGf, repPid);
+    }
+  }
+}
+
+async function scenario12_DrainProtocolAndRestartHandoff(root: string): Promise<void> {
+  header("SIGTERM handoff grace (3/3): protocol edge cases, replay, and restart handoff with first deadline preserved");
+  const dir = path.join(root, "drain-restart");
+  const first = await startServer(dir, { MAX_ACTIVE_REQUESTS: "8", LEASE_TTL_MS: "2500" });
+  const url = first.url;
+  const port = Number(new URL(url).port);
+  let srv2: ProcHandle | null = null;
+  // The restart-handoff worker is started only AFTER the deterministic
+  // protocol section: it is a global poller and would otherwise steal the
+  // hand-driven leases below via its fixture fallback.
+  let rh: ProcHandle | null = null;
+  let rhPid: number | undefined;
+  try {
+    // ---- protocol: confirmation shape, idempotency, first deadline wins ----
+    const op1 = newOpId("drain-confirm-1");
+    const c1 = await call(url, "/worker/shutdown", {
+      opId: op1, workerId: "proto-w", instanceId: "inst-proto-1", graceMs: 1200,
+    });
+    check("shutdown confirmation returns a non-replay envelope",
+      c1.status === 200 && c1.body.kind === "shutdown" && c1.body.replay === false, c1.body);
+    const d1 = c1.body.receipt.deadlineAt as number;
+    check("deadline is exactly confirmedAt + graceMs",
+      d1 - c1.body.receipt.confirmedAt === 1200 && c1.body.receipt.graceMs === 1200, c1.body.receipt);
+
+    const c1b = await call(url, "/worker/shutdown", {
+      opId: op1, workerId: "proto-w", instanceId: "inst-proto-1", graceMs: 99999,
+    });
+    check("same opId replays the original receipt and deadline",
+      c1b.body.replay === true && c1b.body.seq === c1.body.seq && c1b.body.receipt.deadlineAt === d1, c1b.body);
+    const c1c = await call(url, "/worker/shutdown", {
+      opId: newOpId("drain-confirm-1b"), workerId: "proto-w", instanceId: "inst-proto-1", graceMs: 99999,
+    });
+    check("re-confirmation with a fresh op keeps the first deadline",
+      c1c.body.receipt.deadlineAt === d1 && c1c.body.replay === true, c1c.body);
+    const badGrace = await call(url, "/worker/shutdown", {
+      opId: newOpId("bad-grace"), workerId: "proto-w", instanceId: "inst-bad", graceMs: 5,
+    });
+    check("invalid graceMs rejected with BAD_REQUEST and writes no record",
+      badGrace.status === 400 && badGrace.body.error.code === "BAD_REQUEST", badGrace.body);
+
+    // ---- gate vs same-name-different-instance -----------------------------
+    await submit(url, ["proto-key-a"], newOpId("proto-sub-a"));
+    const gated = await call(url, "/worker/lease", { workerId: "proto-w", instanceId: "inst-proto-1", ttlMs: 5000 });
+    check("draining instance gets 204 even with runnable work", gated.status === 204, gated.status);
+    const other = await call(url, "/worker/lease", { workerId: "proto-w", instanceId: "inst-proto-2", ttlMs: 5000 });
+    check("same worker name with a new instance leases normally",
+      other.status === 200 && other.body.lease?.nodeKey === "proto-key-a" && other.body.lease.instanceId === "inst-proto-2",
+      other.body);
+    const doneOp = newOpId("proto-done-a");
+    const done = await call(url, "/worker/complete", {
+      opId: doneOp, leaseId: other.body.lease.leaseId, nodeKey: "proto-key-a",
+      outcome: { ok: true, result: { proto: "a" } },
+    });
+    check("fresh-instance lease commits", done.status === 200, done.body);
+    const doneReplay = await call(url, "/worker/complete", {
+      opId: doneOp, leaseId: other.body.lease.leaseId, nodeKey: "proto-key-a",
+      outcome: { ok: true, result: { proto: "a" } },
+    });
+    check("completed progress receipt replays identically (replay=true, same seq)",
+      doneReplay.body.replay === true && doneReplay.body.seq === done.body.seq, doneReplay.body);
+
+    // ---- grace-first deterministic takeover (grace 500 < TTL 20000) -------
+    const gfSub = await submit(url, ["proto-grace-first"], newOpId("proto-sub-gf"));
+    const gfReqId = gfSub.body.receipt.items[0].requestId as string;
+    const lf = await call(url, "/worker/lease", { workerId: "proto-w2", instanceId: "inst-proto-3", ttlMs: 20000 });
+    const gfToken = lf.body.lease.leaseId as number;
+    const gfLeaseExp = lf.body.lease.expiresAt as number;
+    const sc = await call(url, "/worker/shutdown", {
+      opId: newOpId("proto-sh-gf"), workerId: "proto-w2", instanceId: "inst-proto-3", graceMs: 500,
+    });
+    const gfDeadline = sc.body.receipt.deadlineAt as number;
+    check("grace deadline precedes the original lease expiry", gfDeadline < gfLeaseExp, { gfDeadline, gfLeaseExp });
+    await sleep(Math.max(120, gfDeadline - Date.now()) + 250);
+    const oldLate = await call(url, "/worker/complete", {
+      opId: newOpId("proto-old-gf"), leaseId: gfToken, nodeKey: "proto-grace-first",
+      outcome: { ok: true, result: "too-late" },
+    });
+    check("old token rejected once the grace deadline passed",
+      oldLate.status === 409 && oldLate.body.error.code === "LEASE_OBSOLETE", oldLate.body);
+    const takeGf = await call(url, "/worker/lease", { workerId: "proto-w2", instanceId: "inst-proto-4", ttlMs: 5000 });
+    check("node released at grace deadline is re-leasable by a new instance",
+      takeGf.status === 200 && takeGf.body.lease.nodeKey === "proto-grace-first"
+        && takeGf.body.lease.leaseId !== gfToken && takeGf.body.lease.instanceId === "inst-proto-4",
+      takeGf.body);
+    const gfDoneOp = newOpId("proto-gf-done");
+    const gfDone = await call(url, "/worker/complete", {
+      opId: gfDoneOp, leaseId: takeGf.body.lease.leaseId, nodeKey: "proto-grace-first",
+      outcome: { ok: true, result: { takeover: "grace" } },
+    });
+    check("new token commits the grace-takeover work", gfDone.status === 200, gfDone.body);
+    const gfView = await waitForRequest(url, gfReqId, 8000);
+    check("grace-takeover request succeeded with committed progress",
+      gfView.state === "succeeded" && eq(gfView.result, { takeover: "grace" }), gfView);
+    const gfReplay = await call(url, "/worker/complete", {
+      opId: gfDoneOp, leaseId: takeGf.body.lease.leaseId, nodeKey: "proto-grace-first",
+      outcome: { ok: true, result: { takeover: "grace" } },
+    });
+    check("grace-takeover completion replays the stored receipt",
+      gfReplay.body.replay === true && gfReplay.body.seq === gfDone.body.seq, gfReplay.body);
+
+    // ---- lease-TTL-first deterministic takeover (TTL 400 < grace 5000) -----
+    const lfSub = await submit(url, ["proto-lease-first"], newOpId("proto-sub-lf"));
+    const lfReqId = lfSub.body.receipt.items[0].requestId as string;
+    const l1 = await call(url, "/worker/lease", { workerId: "proto-w3", instanceId: "inst-proto-5", ttlMs: 400 });
+    const lfToken2 = l1.body.lease.leaseId as number;
+    const lfExp2 = l1.body.lease.expiresAt as number;
+    const sc2 = await call(url, "/worker/shutdown", {
+      opId: newOpId("proto-sh-lf"), workerId: "proto-w3", instanceId: "inst-proto-5", graceMs: 5000,
+    });
+    check("lease expiry precedes the longer grace deadline", lfExp2 < sc2.body.receipt.deadlineAt, {
+      lfExp2, deadline: sc2.body.receipt.deadlineAt,
+    });
+    await sleep(700);
+    const staleTtl = await call(url, "/worker/complete", {
+      opId: newOpId("proto-old-lf"), leaseId: lfToken2, nodeKey: "proto-lease-first",
+      outcome: { ok: true, result: "stale" },
+    });
+    check("expired lease token rejected while grace still active",
+      staleTtl.status === 409 && staleTtl.body.error.code === "LEASE_OBSOLETE", staleTtl.body);
+    const takeLf = await call(url, "/worker/lease", { workerId: "proto-w3", instanceId: "inst-proto-6", ttlMs: 5000 });
+    check("TTL-expired node stolen by a new instance",
+      takeLf.status === 200 && takeLf.body.lease.nodeKey === "proto-lease-first"
+        && takeLf.body.lease.leaseId !== lfToken2, takeLf.body);
+    await call(url, "/worker/complete", {
+      opId: newOpId("proto-lf-done"), leaseId: takeLf.body.lease.leaseId, nodeKey: "proto-lease-first",
+      outcome: { ok: true, result: { takeover: "lease-ttl" } },
+    });
+    const lfView = await waitForRequest(url, lfReqId, 8000);
+    check("lease-TTL takeover request succeeded", lfView.state === "succeeded" && eq(lfView.result, { takeover: "lease-ttl" }), lfView);
+
+    // ---- restart handoff: the real draining worker crosses a service restart
+    const rhWorker = startWorker(url, "handoff-old.json", "w-rh", {
+      WORKER_INSTANCE_ID: "inst-rh-old",
+      LEASE_TTL_MS: "20000",
+      WORKER_DRAIN_GRACE_MS: "20000",
+    });
+    rh = rhWorker;
+    rhPid = await workerPid(rhWorker);
+    const rhSub = await submit(url, ["rh-task"], newOpId("rh-sub"));
+    const rhReqId = rhSub.body.receipt.items[0].requestId as string;
+    await waitForLeased(url, "rh-task", 8000);
+    killPid(rhPid, "SIGTERM");
+    const rhConf = await waitForLog(
+      rhWorker, (e) => e.event === "shutdown-confirmed" && e.instanceId === "inst-rh-old", 8000,
+    );
+    const rhDeadline = rhConf.deadlineAt as number;
+    const preDrains = (await get(url, "/debug/drains")).body.drains as any[];
+    check("restart scenario drain recorded before service restart",
+      preDrains.some((d) => d.instanceId === "inst-rh-old" && d.deadlineAt === rhDeadline));
+
+    // Hard-kill the service and bring it back on the SAME port and database.
+    await first.handle.stop("SIGKILL");
+    await waitForServerDown(url);
+    srv2 = await startServerAtPort(dir, port, { MAX_ACTIVE_REQUESTS: "8", LEASE_TTL_MS: "2500" });
+
+    const postDrains = (await get(url, "/debug/drains")).body.drains as any[];
+    const rhRow = postDrains.find((d) => d.instanceId === "inst-rh-old");
+    const protoRow = postDrains.find((d) => d.instanceId === "inst-proto-1");
+    check("first-confirmed deadline for the live worker survives service restart",
+      !!rhRow && rhRow.deadlineAt === rhDeadline, rhRow);
+    check("earlier drain records also survive restart", !!protoRow && protoRow.deadlineAt === d1, protoRow);
+
+    const rhReplay = await call(url, "/worker/shutdown", {
+      opId: `shutdown-inst-rh-old`, workerId: "w-rh", instanceId: "inst-rh-old", graceMs: 20000,
+    });
+    check("shutdown receipt replays after restart with the same seq and deadline",
+      rhReplay.body.replay === true
+        && rhReplay.body.seq === rhConf.seq
+        && rhReplay.body.receipt.deadlineAt === rhDeadline, rhReplay.body);
+
+    const rhGated = await call(url, "/worker/lease", {
+      workerId: "w-rh", instanceId: "inst-rh-old", ttlMs: 1000,
+    });
+    check("drain gate remains enforced after restart", rhGated.status === 204, rhGated.status);
+
+    // The old worker is still alive across the restart; its delayed completion
+    // (3s fixture sleep) lands once the service is back and commits progress.
+    const rhView = await waitForRequest(url, rhReqId, 20000);
+    check("draining worker late reply commits across a service restart",
+      rhView.state === "succeeded" && eq(rhView.result, { restartHandoff: true }), rhView);
+    await waitForLog(
+      rhWorker, (e) => e.event === "completed" && e.node === "rh-task" && e.status === 200, 12000,
+    );
+    await waitForHandleExit(rhWorker, 12000);
+    const rhExit = jsonLogs(rhWorker).filter((e) => e.event === "worker-exit").pop();
+    check("restart-handoff worker exits cleanly after its receipt settled",
+      rhExit?.code === 0 && rhExit?.reason === "settled", rhExit);
+
+    // The invalid-grace attempt wrote no drain row.
+    const badRows = await sqliteScalar(first.dbPath, "SELECT COUNT(*) AS n FROM worker_drains WHERE instance_id=?", "inst-bad");
+    check("rejected shutdown wrote no persistent record", badRows === 0, { badRows });
+  } finally {
+    if (rh) await reapWorker(rh, rhPid);
+    if (srv2) await srv2.stop().catch(() => {});
+    await first.handle.stop().catch(() => {});
+  }
+}
+
 // --------------------------------------------------------------------- main
 
 async function main(): Promise<void> {
@@ -666,6 +1287,9 @@ async function main(): Promise<void> {
     await mkdir(main2Dir, { recursive: true });
     server = await startServer(main2Dir, { MAX_ACTIVE_REQUESTS: "8" });
     await scenario9_WorkerCrashAndFlaky(server.url, crashDir);
+    await scenario10_DrainGraceLateReply(server.url, server.dbPath);
+    await scenario11_SameNameReplacement(server.url);
+    await scenario12_DrainProtocolAndRestartHandoff(root);
     await scenario8_CapacityAndHistory();
   } catch (err) {
     failures++;

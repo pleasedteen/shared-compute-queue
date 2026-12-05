@@ -1,0 +1,6 @@
+{
+  "*": { "type": "value", "result": { "default": true, "by": "replacement" } },
+  "same-quick": { "type": "value", "result": { "quick": true } },
+  "takeover-lease-first": { "type": "sleep", "ms": 300, "result": { "by": "same-name-replacement" } },
+  "takeover-grace-first": { "type": "sleep", "ms": 300, "result": { "by": "grace-deadline-replacement" } }
+}

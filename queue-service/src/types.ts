@@ -27,6 +27,26 @@ export interface LeaseView {
   childResults: Record<string, Result>;
   /** Deadline (unix ms) after which another worker may steal the lease. */
   expiresAt: number;
+  /**
+   * Stable identity of the exact worker *process* holding the lease. The
+   * WORKER_ID is a name that a replacement process may reuse; instanceId is
+   * unique per process boot and is what shutdown-drain gating keys on.
+   */
+  instanceId?: string | null;
+}
+
+/** A persisted worker handoff/drain confirmation (one row per process instance). */
+export interface DrainView {
+  instanceId: string;
+  workerId: string;
+  /** Unix ms when the first confirmation was committed. */
+  confirmedAt: number;
+  /** Requested handoff grace in ms; the deadline is confirmedAt + graceMs. */
+  graceMs: number;
+  /** First-confirmed handoff deadline (unix ms); never extended by repeats/restarts. */
+  deadlineAt: number;
+  /** Monotonic seq of the original shutdown confirmation receipt. */
+  confirmSeq: number;
 }
 
 export interface SubmitItemResult {
@@ -43,7 +63,7 @@ export interface ReceiptEnvelope<T> {
   /** Monotonic server sequence; explains the real commit order. */
   seq: number;
   opId: string;
-  kind: "submit" | "cancel" | "complete" | "declare" | "abandon";
+  kind: "submit" | "cancel" | "complete" | "declare" | "abandon" | "shutdown";
   replay: boolean;
   receipt: T;
 }

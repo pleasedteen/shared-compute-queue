@@ -138,14 +138,34 @@ export function createApp(store: Store, leaseTtlMs: number): Server {
       // ---- worker-facing endpoints ---------------------------------------
       if (req.method === "POST" && path === "/worker/lease") {
         const workerId = String(body.workerId ?? "");
+        const instanceId = body.instanceId === undefined || body.instanceId === null
+          ? undefined
+          : String(body.instanceId);
         const ttl = Number(body.ttlMs ?? leaseTtlMs);
         if (!workerId) throw new StoreError(ErrorCodes.BAD_REQUEST, "workerId is required");
+        if (instanceId !== undefined && instanceId.length === 0) {
+          throw new StoreError(ErrorCodes.BAD_REQUEST, "instanceId must be a non-empty string");
+        }
         if (!Number.isFinite(ttl) || ttl < 100) {
           throw new StoreError(ErrorCodes.BAD_REQUEST, "ttlMs must be a number >= 100");
         }
-        const out = await store.lease(workerId, ttl, now);
+        const out = await store.lease(workerId, ttl, now, instanceId);
         if (!out) return sendJson(res, 204, {});
         return sendJson(res, 200, out);
+      }
+
+      if (req.method === "POST" && path === "/worker/shutdown") {
+        const opId = String(body.opId ?? "");
+        const workerId = String(body.workerId ?? "");
+        const instanceId = String(body.instanceId ?? "");
+        const graceMs = Number(body.graceMs ?? 10_000);
+        if (!opId || !workerId || !instanceId) {
+          throw new StoreError(ErrorCodes.BAD_REQUEST, "opId, workerId and instanceId are required");
+        }
+        if (!Number.isFinite(graceMs) || graceMs < 100 || graceMs > 600_000) {
+          throw new StoreError(ErrorCodes.BAD_REQUEST, "graceMs must be a number between 100 and 600000");
+        }
+        return sendJson(res, 200, await store.confirmShutdown(opId, workerId, instanceId, graceMs, now));
       }
 
       if (req.method === "POST" && path === "/worker/complete") {
@@ -191,6 +211,10 @@ export function createApp(store: Store, leaseTtlMs: number): Server {
 
       if (req.method === "GET" && path === "/debug/active") {
         return sendJson(res, 200, await store.debugActive());
+      }
+
+      if (req.method === "GET" && path === "/debug/drains") {
+        return sendJson(res, 200, await store.debugDrains());
       }
 
       sendJson(res, 404, { error: { code: "NOT_FOUND", message: `no route for ${req.method} ${path}` } });
